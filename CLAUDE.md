@@ -71,7 +71,7 @@ The repo has no test suite and no linter. To validate a change, run the full-opt
 - `get_pairs` is the single place where indices become model inputs and targets, with images converted to float in [0, 1] per batch. The overfit test, the baselines, and training all use it.
 - `language_input` is a zero vector of size 512, since there is only one task per dataset.
 
-**Pipeline (`models/pipeline.py`)**: `make_dataset` wraps `get_pairs` in `tf.numpy_function` over shuffled, batched `pair_index`.
+**Pipeline (`models/pipeline.py`)**: `make_dataset` wraps `get_pairs` in `tf.numpy_function` over shuffled, batched `pair_index`. Phase 3 (`--augment`, training pipeline only): a second `map` applies `models/augment.py` (random zoom 1–1/0.95, rotation ±5°, UMI colour jitter with hue 0.02) to frame t and the WM target t+1 with the same parameters, from the stateless seed (run seed, batch number); `get_pairs` and val never change. `scripts/analysis/look_augmentation.py` checks it and saves example PNGs.
 
 **Model (`models/simple_world_model/swm.py`, `models/encoders.py`, `models/state_only.py`)**
 - The encoder is selected by name: `simple_cnn` (the original 4 convs) or a Keras Applications backbone.
