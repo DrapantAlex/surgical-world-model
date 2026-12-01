@@ -16,12 +16,15 @@ the names of scripts/train.py (val_action_output_loss, ..._huber, the reference 
   python -m scripts.train_state_only ... --chunk 16 --history \
       --keep-ranges configs/keep_ranges/star_il_tool_visible.csv --val-every 1000   # experiment B
   python -m scripts.train_state_only ... --absolute skip   # R1 (direct: R2), needs --chunk
+  python -m scripts.train_state_only ... --absolute skip-offset   # R1-C: R1's output, R0's loss
 
 NEW (absolute): --absolute skip | direct, the chunk as absolute z-scored actions a_n(t+i) with
 a_n(t-1) as an input (models/state_only.py). The loss is in z-units (not comparable to B's);
 the evaluation converts the prediction back to option-C offsets, so val_metrics.json has B's
 keys, + ratio_standstill/... and copycat/... (scripts/analysis/look_absolute_actor.py: the
 same numbers for B's runs too).
+skip-offset (R1-C): R1's skip, but the head works in option-C units (÷F before the skip) and the
+loss is R0's (state_only.offset_huber): the logged loss and reference lines are B's units.
 """
 import argparse
 import time
@@ -41,7 +44,7 @@ from models.references import (absolute_reference_huber, constvel_huber, standst
                                trainmean_huber)
 from models.run_config import (OUTPUTS, check_schedule, episodes_for, git_commit,
                                prepare_stats, save_json)
-from models.state_only import ABSOLUTE, HIDDEN, build_state_only_actor
+from models.state_only import ABSOLUTE, HIDDEN, Z_LOSS, build_state_only_actor, offset_huber
 from scripts.analysis.check_orientation_error import check_run
 from scripts.train import WANDB_PROJECT
 
@@ -81,7 +84,8 @@ def parse_args():
     p.add_argument("--absolute", choices=ABSOLUTE, default=None,   # NEW (absolute)
                    help="the chunk as absolute z-scored actions, a(t-1) as an input: skip = R1 "
                         "(a(t-1) + zero-initialised change: untrained = stand-still exactly), "
-                        "direct = R2 (linear head); needs --chunk; default: offsets (B)")
+                        "direct = R2 (linear head), skip-offset = R1-C (R1's output trained "
+                        "with B's offset loss); needs --chunk; default: offsets (B)")
     p.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
     args = p.parse_args()
     if args.val_every is not None and args.val_every <= 0:
@@ -140,7 +144,7 @@ def prepare_data(args, out):
                                  chunk=args.chunk, keep_ranges=keep_ranges, history=args.history)
               for s in ("train", "val")}
     reference_logs = {}
-    if args.absolute:   # NEW (absolute): the same three lines, in the z-units of this loss
+    if args.absolute in Z_LOSS:   # NEW (absolute): the same three lines, in the z-units of this loss
         lines = absolute_reference_huber(splits["train"], splits["val"], stats)
         reference_logs = {f"val_action_output_loss_{who}": v for who, v in lines.items()}
     elif args.chunk:   # E8: stand-still, input-free mean train offset, constant velocity
@@ -169,21 +173,24 @@ def main():
     schedule.pop("vis_every_checks")
 
     state_dim, action_dim = data.feature_dims(root)
+    F = train_split.get("chunk_factor")   # E8 / NEW (absolute, R1-C): None without --chunk
     model = build_state_only_actor(state_dim, action_dim, args.hidden, action_chunk=args.chunk,
                                    history_dim=state_dim + action_dim if args.history else 0,
-                                   absolute=args.absolute)   # NEW (absolute)
-    if args.absolute == "skip":   # NEW (absolute): the untrained R1 must BE stand-still, exactly
+                                   absolute=args.absolute, chunk_factor=F)   # NEW (absolute)
+    if args.absolute in ("skip", "skip-offset"):   # NEW (absolute): untrained R1 / R1-C = stand-still
         x_val = xy(val, args.absolute)[0]
         pred0 = model.predict(x_val, batch_size=1024, verbose=0)
         if not np.array_equal(pred0, np.broadcast_to(x_val["anchor_input"][:, None], pred0.shape)):
-            raise SystemExit("--absolute skip: the untrained prediction is not a_n(t-1) exactly")
-        print(f"--absolute skip: untrained prediction = a_n(t-1) exactly on all "
+            raise SystemExit(f"--absolute {args.absolute}: the untrained prediction is not a_n(t-1) exactly")
+        print(f"--absolute {args.absolute}: untrained prediction = a_n(t-1) exactly on all "
               f"{len(pred0)} val pairs (stand-still)")
     monitor = MONITOR if new_mode(args) else MONITOR_E2
+    # the actor loss of scripts/train.py; NEW (absolute, R1-C): R0's loss on the absolute output
+    huber = offset_huber(F) if args.absolute == "skip-offset" else keras.losses.huber
     model.compile(optimizer=keras.optimizers.Adam(learning_rate=args.lr),
-                  loss=keras.losses.Huber(),   # the actor loss of scripts/train.py
-                  # NEW (B): the exact per-pair Huber, as run_config.build_model
-                  metrics=([keras.metrics.MeanMetricWrapper(keras.losses.huber, name="huber")]
+                  loss=offset_huber(F) if args.absolute == "skip-offset" else keras.losses.Huber(),
+                  # NEW (B): the exact per-pair Huber, as run_config.build_model (in the loss's units)
+                  metrics=([keras.metrics.MeanMetricWrapper(huber, name="huber")]
                            if new_mode(args) else None))
 
     cfg = {**vars(args), "model_type": "state_only", "encoder": "state_only",

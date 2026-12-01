@@ -1424,3 +1424,101 @@ Controller run `smoke-wm-balance-controller-rho03-n7` (the same as the N = 10 ru
 - [ ] Equivalence rerun with the new 2b criterion (≤ 2× the 1-ulp control).
 - [ ] Remove the guard once check e passes, then check f (step time), then the 5 screening runs.
 - [ ] Later: the image-gradient oscillation in a WM-on history-style run **without** balancing (a diagnostic trace flag).
+
+## 2026-12-01
+
+Tags: **[M]** = measured on my files, **[H]** = hypothesis (not tested).
+
+Runs (state-only actor, chunk 16, history, trimmed, `--val-every 1000`, seed 0, same val pairs: 17,692 in 51 episodes):
+- **R0** = B (11-23), `star-il-stateonly-canonq-chunk16-trim-hist-val1000-seed0`: option-C offsets.
+- **R1** = `...-abs-skip-seed0`: absolute z-scored chunk a_n(t+i); a_n(t−1) as an input; output = a_n(t−1) + zero-initialised change. Untrained = stand-still exactly (checked before training on all val pairs). Loss: Huber on a_n(t+i), z-units.
+- **R2** = `...-abs-direct-seed0`: the same input and loss; a linear head outputs a_n(t+i) directly.
+
+### Today in five lines
+
+- **Absolute targets are worse than offsets: R1 0.662× stand-still vs R0 0.502× (+32 %)**, and R0 wins at every step, in mm (+4 %) and in degrees (+21 %). R0's three seeds span 0.5007–0.5015, so the gap is not seed noise (but R1 has one seed). [M]
+- **The skip is needed: R2 is 1.55× stand-still**, worse than doing nothing on average and 5.1× at step 1. [M]
+- **Nobody is a copycat.** R1 moves as much as R0 (position 0.88 vs 0.85 of the true move); the failure is the opposite, **too much motion at the first steps** (R1's rotation 1.29×, R2's 4.0× the true move at step 1). [M]
+- **Why R1 loses: the z-unit loss ignores the first steps.** Steps 1–4 are 2.3 % of R1's loss (R0: 16.4 %); its step-16 loss is 216× its step-1 loss (R0: 5×). R1 ≈ R0 at step 16 (2.96 vs 2.92 mm), 4.7× worse at step 1. [M for the shares; H that this is the cause]
+- **What it solves: the loss scale.** R1's actor loss ≈ 0.0018, against WM losses of 0.00015–0.00023 (11-23): ≈ 10× instead of ≈ 2,000–3,000×. [M, across runs]
+
+### Results (`look_absolute_actor`, best weights, all predictors on the same val pairs)
+
+| | × stand-still mean | step 1 | step 8 | step 16 | mm mean | deg mean | best check |
+|---|---|---|---|---|---|---|---|
+| **R0** offsets | **0.502** | **0.120** | **0.537** | **0.623** | **1.477** | **0.387** | 22.3 epochs |
+| **R1** absolute, skip | 0.662 | 0.569 | 0.661 | 0.711 | 1.531 | 0.470 | 3.7 epochs |
+| **R2** absolute, direct | 1.553 | 5.128 | 1.081 | 0.931 | 1.776 | 0.649 | 13.7 epochs |
+| constant velocity | 1.185 | 0.968 | 1.183 | 1.418 | 2.452 | 0.761 | – |
+| stand-still | 1 | 1 | 1 | 1 | 2.764 | 0.557 | – |
+
+Per step in mm (position) [M]:
+
+| step | 1 | 2 | 4 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|
+| R0 | 0.093 | 0.187 | 0.525 | 1.391 | 2.202 | 2.918 |
+| R1 | 0.157 | 0.253 | 0.595 | 1.441 | 2.253 | 2.962 |
+| R2 | 0.667 | 0.697 | 0.917 | 1.629 | 2.420 | 3.121 |
+| stand-still | 0.390 | 0.757 | 1.456 | 2.711 | 3.819 | 4.837 |
+
+- × stand-still = chunk Huber in option-C units ÷ stand-still's, on the same pairs (the diary's usual measure). The R1/R2 predictions are converted back to option-C offsets for it (`data.absolute_to_offsets`). mm and degrees do not depend on the loss units.
+- Self-check: on the A100, R0 and R1 reproduce their saved `val_metrics.json` exactly and R2 within 1.5·10⁻⁵. On CPU they differ by up to 3.5·10⁻⁴ (R0) and 1.1·10⁻³ (R2) because of TF32 (training evaluates with TF32 matmuls). [M]
+
+### Copycat check (`copycat/`: mean predicted move ÷ mean true move from a(t−1); 0 = stand-still, 1 = the true amount)
+
+| | position mean | position step 1 | rotation mean | rotation step 1 | rotation step 16 |
+|---|---|---|---|---|---|
+| R0 | 0.85 | 0.98 | 0.67 | 0.99 | 0.65 |
+| R1 | 0.88 | 1.02 | 0.88 | **1.29** | 0.84 |
+| R2 | 0.94 | **1.97** | 1.15 | **4.02** | 0.99 |
+| constant velocity | 1.19 | 1.00 | 1.34 | 1.00 | 1.42 |
+
+- R1 starts at stand-still exactly and still learns to move as much as R0, so the zero-initialised skip does **not** trap it at stand-still. [M]
+- The ratio ignores direction: it measures how much a predictor moves, not whether it moves the right way. So it is read next to × stand-still, not alone.
+- R2's step-1 move (0.77 mm, 0.36°) is 2× / 4× the true one (0.39 mm, 0.09°), and its step-1 error (0.67 mm) is larger than the whole true step-1 move. [M]
+
+### Two mechanisms
+
+**(1) Without the skip, the network must rebuild a(t−1) itself (R2).** One step of motion is ≈ 1/1000 of the action spread (10-29), so any reconstruction error of a(t−1) becomes made-up motion, worst where the true move is smallest (step 1). [M for the numbers; H for the explanation]
+- Supporting sign: R2 is the only run whose metrics move by 10⁻³ between TF32 and CPU, because its offsets are a difference of two nearly equal numbers. [M]
+- R1 does not have this problem: a(t−1) passes through the skip exactly.
+
+**(2) In z-units the loss weights the far steps and is plain MSE.** [M for the measurements; H that this causes the step-1 gap]
+- Huber regime: in z-units only **0.01 %** of R1's errors exceed Huber's δ = 1 (RMS error 0.059), so the loss is effectively MSE. In option-C units **11.4 %** of R0's errors are in the linear part (RMS 1.9, max 170), so Huber's robustness to large errors is active there. [M]
+- Step weights: an error's size in z-units grows with the step, and MSE squares it. Steps 1–4 are 2.3 % of R1's loss (R0: 16.4 %), steps 13–16 are 54.6 % (R0: 30.9 %), and its step-16/step-1 loss ratio is 216× (R0: 5×). Option C divides each step by its own typical move, so every step counts about equally. [M]
+- This fits the step profile: R1 ≈ R0 at step 16, 4.7× worse at step 1.
+
+### Training curves (val and train ÷ the run's own stand-still line)
+
+| | best check | val ÷ ss at best | train/val gap at best | gap at the end |
+|---|---|---|---|---|
+| R0 | 102 (22.3 epochs) | 0.501 | 0.034 | 0.049 (check 148) |
+| R1 | 17 (3.7 epochs) | 0.394 (z-units) | 0.046 | 0.097 (check 63) |
+| R2 | 63 (13.7 epochs) | 0.429 (z-units) | 0.090 | 0.133 (check 109) |
+
+- R1 reaches its best much earlier, and its gap doubles afterwards: **both absolute runs memorise more than R0.** The gaps are each in their own loss units, so only the trend is comparable. [M]
+- Two candidate causes [H]: the absolute a(t−1) input, or the z-unit loss. (R0 already sees the absolute joint angles s(t).)
+- R2 starts at 14× its stand-still line on train (a random absolute head) and needs ≈ 3 checks to reach stand-still. [M]
+
+### Limits
+
+- One seed each for R1 and R2.
+- R1/R2's best check is chosen by their own z-unit loss, not by × stand-still; only the best weights are saved, so a better checkpoint in option-C units cannot be excluded.
+- × stand-still is R0's own training loss and so favours R0; mm and degrees are neutral, and R0 wins there too (R1: +4 % / +21 %).
+
+### Code
+
+- `--absolute skip|direct` on `scripts/train_state_only.py` (`models/state_only.py`); conversions in `models/data.py`; `copycat_metrics` and `standstill_ratio` in `models/metrics.py`; z-unit reference lines in `models/references.py`; `scripts/analysis/look_absolute_actor.py` (R0/R1/R2 table + self-check).
+- Checks: B smoke run byte-identical before/after on CPU (except `epoch_time_s`); check_eval_unchanged UNCHANGED; R1/R2 smoke runs; the untrained R1 equals stand-still exactly.
+- Also today: the `--wm-balance` code (experiment (c), closed 11-26) and `look_encoder_gradients.py` were removed (`129aa08`); the entries above keep the record.
+
+### Decisions
+
+- **R2 dropped:** the skip is needed.
+- **Next run: R1-C** = R1's architecture (a(t−1) input + skip, absolute output) trained with R0's loss: Huber on (â(t+i) − a(t−1)) / scale_i, the option-C offsets computed from the absolute output. The anchor cancels, so it is R0's loss with the a(t−1) input added. It isolates the input's effect (memorisation?), and if R1-C ≈ R0 it gives an absolute output at no cost.
+
+### Next steps
+
+- [ ] R1-C, seed 0; same evaluation table (`look_absolute_actor`).
+- [ ] Seeds 1–2 for R1-C and R1.
+- [ ] Short write-up for Michael: the R0/R1/R2 table, the two lessons, R1-C.

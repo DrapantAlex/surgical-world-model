@@ -8,15 +8,41 @@ NEW (B): the same actor head as the history runs, minus the image: optional acti
 (E8) and history input [Δs(t), Δa(t-1)] / scale (data.py D3). Defaults give the old E2 model.
 NEW (absolute): --absolute skip | direct, the chunk as absolute z-scored actions a_n(t+i).
 """
+import numpy as np
 from tensorflow import keras
 from tensorflow.keras import layers
 
 HIDDEN = 256   # same width as the actor head in swm.py (section C)
-ABSOLUTE = ("skip", "direct")   # NEW (absolute): R1, R2
+ABSOLUTE = ("skip", "direct", "skip-offset")   # NEW (absolute): R1, R2, R1-C
+Z_LOSS = ("skip", "direct")   # trained on the z-scored absolute chunk; skip-offset: on R0's offsets
+
+
+class FixedScale(layers.Layer):
+    """NEW (absolute, R1-C): x / F with a FIXED (k, action_dim) array F (no weights): turns a
+    change in option-C units into z-units (data.chunk_factor: offset_C = Δa_n * F)."""
+    def __init__(self, factor, **kwargs):
+        super().__init__(**kwargs)
+        self.factor = np.asarray(factor, np.float32)
+
+    def call(self, x):
+        return x / self.factor
+
+
+def offset_huber(factor):
+    """NEW (absolute, R1-C): R0's loss on an absolute prediction. y_true = a_n(t+i), y_pred =
+    â_n(t+i), both z-units; Huber on (â - a) * F = Huber on (Δ̂_C - offset_C): a(t-1) cancels.
+    The difference is taken BEFORE scaling (two near-equal z-values, then x F). Per-element
+    mean over the last axis, as keras.losses.huber, so the compiled loss = R0's Huber()."""
+    F = np.asarray(factor, np.float32)
+    def loss(y_true, y_pred):
+        d = (y_pred - y_true) * F
+        return keras.losses.huber(keras.ops.zeros_like(d), d)
+    loss.__name__ = "offset_huber"
+    return loss
 
 
 def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=None,
-                           history_dim=0, absolute=None):
+                           history_dim=0, absolute=None, chunk_factor=None):
     # NEW (B): action_chunk = k -> k offsets from a(t-1), shape (k, action_dim), as swm.py (E8);
     #   history_dim = len(h(t)) = state_dim + action_dim -> one more Input, appended LAST to
     #   the actor's concat (the order of swm.py). 0 / None: the old E2 graph, unchanged.
@@ -25,12 +51,18 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
     #   "skip"   (R1): a_n(t+i) = a_n(t-1) + Δ̂_i, the last Dense zero-initialised (kernel AND
     #                  bias), so the untrained model is stand-still exactly;
     #   "direct" (R2): the last Dense outputs a_n(t+i) itself (default init, as the offset head).
+    #   "skip-offset" (R1-C): as "skip", but the zero-initialised Dense outputs the change in
+    #                  option-C units (R0's head) and FixedScale divides it by chunk_factor F
+    #                  (required) before the skip: a_n(t+i) = a_n(t-1) + Δ̂_C / F. Trained on
+    #                  R0's loss, Huber((â - a) * F) = Huber(Δ̂_C - offset_C): same units as R0.
     #   None: the graphs above, unchanged.
     if history_dim < 0:
         raise ValueError(f"history_dim must be >= 0, got {history_dim}")
     if absolute is not None and (absolute not in ABSOLUTE or action_chunk is None):
         raise ValueError(f"absolute must be one of {ABSOLUTE} and needs action_chunk, "
                          f"got {absolute!r} with action_chunk={action_chunk}")
+    if absolute == "skip-offset" and chunk_factor is None:
+        raise ValueError("absolute='skip-offset' needs chunk_factor (data.chunk_factor(stats))")
     state_input = keras.Input(shape=(state_dim,), name="state_input")
     anchor = ([keras.Input(shape=(action_dim,), name="anchor_input")]      # NEW (absolute)
               if absolute else [])
@@ -43,11 +75,13 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
     a_x = layers.Dense(hidden, activation="relu")(x)
     if action_chunk is None:
         action_output = layers.Dense(action_dim, name="action_output")(a_x)
-    elif absolute == "skip":
-        # NEW (absolute, R1): Δ̂ = zero-initialised Dense; a(t-1) repeated k times and added
+    elif absolute in ("skip", "skip-offset"):
+        # NEW (absolute, R1 / R1-C): Δ̂ = zero-initialised Dense; a(t-1) repeated k times and added
         a_x = layers.Dense(action_chunk * action_dim, kernel_initializer="zeros",
                            bias_initializer="zeros", name="action_chunk")(a_x)
         delta = layers.Reshape((action_chunk, action_dim), name="action_change")(a_x)
+        if absolute == "skip-offset":   # R1-C: option-C units -> z-units
+            delta = FixedScale(chunk_factor, name="offset_to_z")(delta)
         repeated = layers.RepeatVector(action_chunk, name="anchor_repeat")(anchor[0])
         action_output = layers.Add(name="action_output")([repeated, delta])
     else:
@@ -60,10 +94,11 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
     return keras.Model(inputs=inputs, outputs=action_output, name="state_only_actor")
 
 
-def build_from_config(cfg, state_dim, action_dim):
+def build_from_config(cfg, state_dim, action_dim, chunk_factor=None):
     """NEW (absolute): the state-only actor of a saved run, from its config.json (the same call
-    as scripts/train_state_only.py). Runs saved before an option get its default (off)."""
+    as scripts/train_state_only.py). Runs saved before an option get its default (off).
+    chunk_factor: data.chunk_factor of the run's own stats; used only by "skip-offset"."""
     return build_state_only_actor(
         state_dim, action_dim, cfg.get("hidden", HIDDEN), action_chunk=cfg.get("chunk"),
         history_dim=state_dim + action_dim if cfg.get("history", False) else 0,
-        absolute=cfg.get("absolute"))
+        absolute=cfg.get("absolute"), chunk_factor=chunk_factor)

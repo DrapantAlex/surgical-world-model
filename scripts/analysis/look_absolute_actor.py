@@ -1,5 +1,5 @@
 """Absolute vs offset chunks on the state-only actor: R0 (B, offsets), R1 (--absolute skip),
-R2 (--absolute direct), measured the same way.
+R1-C (--absolute skip-offset), R2 (--absolute direct, dropped 12-01), measured the same way.
 
 Question: does predicting absolute z-scored actions change how good the actor is, and does it
 make the actor a copycat of a(t-1) (stand-still)?
@@ -16,7 +16,7 @@ REL_TOL (relative), else exit 1. All runs must share the same val pairs (one tab
 
 Outputs (outputs/analysis/absolute_actor/): table.csv (metric x predictor), table.json
 
-  python -m scripts.analysis.look_absolute_actor                 # R0, R1, R2 (seed 0)
+  python -m scripts.analysis.look_absolute_actor                 # R0, R1, R1-C (seed 0)
   python -m scripts.analysis.look_absolute_actor <run> [<run> ...]
 """
 import argparse
@@ -36,7 +36,8 @@ from scripts.train_state_only import xy
 OUT = OUTPUTS / "analysis" / "absolute_actor"
 RUNS = ("star-il-stateonly-canonq-chunk16-trim-hist-val1000-seed0",              # R0 (B)
         "star-il-stateonly-canonq-chunk16-trim-hist-val1000-abs-skip-seed0",     # R1
-        "star-il-stateonly-canonq-chunk16-trim-hist-val1000-abs-direct-seed0")   # R2
+        "star-il-stateonly-canonq-chunk16-trim-hist-val1000-abs-skipoff-seed0")  # R1-C
+# R2 (dropped 12-01): ...-abs-direct-seed0, by name
 REL_TOL = 1e-3   # saved vs recomputed. Runs are evaluated on an A100 with TF32 matmuls (TF's
                  # default): there R0 reproduces exactly (0.0); on CPU (no TF32) up to 3.5e-4
                  # (chunk/kuka_pose_mm/step_01), measured 2026-12-01. Wrong pairs or weights: >> 1e-3
@@ -56,7 +57,7 @@ def measure(run):
                           chunk=cfg["chunk"], keep_ranges=run_keep_ranges(cfg, out),
                           history=cfg.get("history", False))
     state_dim, action_dim = data.feature_dims(root)
-    model = build_from_config(cfg, state_dim, action_dim)
+    model = build_from_config(cfg, state_dim, action_dim, chunk_factor=val["chunk_factor"])
     model.load_weights(str(out / "best.weights.h5"))
     absolute = cfg.get("absolute")   # None: runs saved before --absolute (B)
     t = val["pair_index"]
