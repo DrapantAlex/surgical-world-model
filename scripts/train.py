@@ -21,6 +21,8 @@ The test split is never loaded.
                                               # only the kept frames (pairs + statistics)
   python -m scripts.train ... --val-every 500 # one check (full val) every 500 train batches
   python -m scripts.train ... --history       # + [Δs(t), Δa(t-1)] as input to both branches
+  python -m scripts.train ... --chunk 16 --absolute skip-offset --loss l1
+                                              # Phase 2: the state-only R1-C + L1 actor head
 """
 import argparse
 import json
@@ -42,10 +44,11 @@ from models.pipeline import make_dataset
 from models.references import (constvel_huber, constvel_state_mse_per_dim, copy_frame_mse,
                                copy_state_mse, copy_state_mse_per_dim, glitch_thresholds,
                                standstill_huber, trainmean_huber)
-from models.run_config import (LOSS_WEIGHTS, OUTPUTS, build_model, check_schedule,
+from models.run_config import (LOSS_WEIGHTS, LOSSES, OUTPUTS, build_model, check_schedule,
                                dataset_root, delta_factor, episodes_for, freeze_label,
                                git_commit, loss_weights, metric_name, prepare_stats,
-                               run_history, run_keep_ranges, run_quat_ref, save_json)
+                               run_absolute, run_history, run_keep_ranges, run_loss,
+                               run_quat_ref, save_json)
 from models.simple_world_model.swm import WM_MIXER_KERNEL
 
 # --- 0: fixed choices (deliberately not command-line options) ---
@@ -101,6 +104,12 @@ def parse_args():
     p.add_argument("--history", action="store_true",
                    help="history inputs: h(t) = [Δs(t), Δa(t-1)] / train std, to the actor and "
                         "the WM (scale saved in norm_stats.json); 0 where the earlier row is missing")
+    p.add_argument("--absolute", choices=["skip-offset"], default=None,   # NEW (Phase 2)
+                   help="needs --chunk: the state-only R1-C actor head, a(t-1) as an actor input, "
+                        "output = a(t-1) + zero-initialised change ÷ F (absolute chunk), trained "
+                        "on the option-C offsets")
+    p.add_argument("--loss", choices=list(LOSSES), default="huber",       # NEW (Phase 2)
+                   help="the actor loss (huber = every earlier run)")
     p.add_argument("--keep-ranges", default=None,
                    help="CSV episode, first_visible, last_visible: use only those frames for "
                         "pairs and statistics (copied into the run folder, with its hash)")
@@ -128,6 +137,8 @@ def parse_args():
         p.error("--state-layers must be >= 1")
     if args.wm_mixer_blocks < 0:
         p.error("--wm-mixer-blocks must be >= 0")
+    if args.absolute and not args.chunk:   # NEW (Phase 2)
+        p.error("--absolute needs --chunk")
     if args.state_skip and args.state_delta:
         p.error("--state-skip and --state-delta are two different state heads: choose one")
     # keep-ranges files are checked here, before the run folder exists
@@ -174,10 +185,13 @@ def train(args):
         args.state_delta)   # the keep-ranges file was checked in parse_args
     train_split = data.load_split("train", root=root, stats=stats, quat_ref=quat_ref,
                                   episodes=episodes_for("train", args.max_episodes, root),
-                                  chunk=args.chunk, keep_ranges=keep_ranges, history=args.history)
+                                  chunk=args.chunk, keep_ranges=keep_ranges, history=args.history,
+                                  absolute=bool(args.absolute))   # NEW (Phase 2)
     val = data.load_split("val", root=root, stats=stats, quat_ref=quat_ref,
                           episodes=episodes_for("val", args.max_episodes, root), chunk=args.chunk,
-                          keep_ranges=keep_ranges, history=args.history)
+                          keep_ranges=keep_ranges, history=args.history,
+                          absolute=bool(args.absolute))
+
     # evaluation schedule: one Keras "epoch" = one check (run_config.check_schedule; shuffle
     # order: see below)
     schedule = check_schedule(len(train_split["pair_index"]), args.batch_size, args.epochs,
@@ -220,9 +234,12 @@ def train(args):
     glitch_thr = glitch_thresholds(train_split)   # for the glitch report of the final evaluation
     if args.chunk:   # E8: the actor's reference lines, in the loss units:
         # stand-still (offsets 0), the input-free mean train offset and constant velocity
-        reference_logs["val_action_output_loss_standstill"] = standstill_huber(val)
-        reference_logs["val_action_output_loss_trainmean"] = trainmean_huber(train_split, val)
-        reference_logs["val_action_output_loss_constvel"] = constvel_huber(val, stats)
+        # NEW (Phase 2): in the run's own loss (--loss; huber = Huber(), as before). Also right for
+        #   --absolute: its loss is on the option-C offsets, where these lines are measured
+        line_loss = LOSSES[args.loss][0]()
+        reference_logs["val_action_output_loss_standstill"] = standstill_huber(val, line_loss)
+        reference_logs["val_action_output_loss_trainmean"] = trainmean_huber(train_split, val, line_loss)
+        reference_logs["val_action_output_loss_constvel"] = constvel_huber(val, stats, line_loss)
     if factor is not None:
         reference_logs["val_next_state_output_loss_zero"] = metrics.state_delta_metrics(
             val["states"][val["pair_index"]], val["states"][val["pair_index"]],
@@ -235,6 +252,14 @@ def train(args):
         print(f"state skip check: max |next_state - state_input| = {gap} (must be 0)")
         if gap != 0.0:
             raise AssertionError(f"untrained --state-skip model is not copy_state (gap {gap})")
+    if args.absolute:   # NEW (Phase 2): before any training, the actor must be stand-still exactly
+        inputs, _ = next(iter(val_ds))
+        pred_action = model(inputs, training=False)[0].numpy()
+        anchor = inputs["anchor_input"].numpy()[:, None]
+        if not np.array_equal(pred_action, np.broadcast_to(anchor, pred_action.shape)):
+            raise SystemExit("--absolute: the untrained actor is not a_n(t-1) exactly")
+        print(f"--absolute: untrained actor = a_n(t-1) exactly on the first val batch "
+              f"({len(anchor)} pairs x {pred_action.shape[1]} steps)")
     cfg.update(
         freeze=freeze_label(cfg), monitor=MONITOR, loss_weights=loss_weights(cfg),
         wm_mixer_kernel=WM_MIXER_KERNEL,   # 1c: fixed in swm.py, recorded with every run
@@ -294,6 +319,8 @@ def train(args):
     chunk_base = chunk_baseline_metrics(val, stats, root) if args.chunk else None
     if chunk_base is not None:
         save_json(chunk_base, out / "chunk_baselines.json")
+    if args.absolute:   # NEW (Phase 2): x stand-still per step (copycat/...: in evaluate)
+        val_metrics.update(metrics.standstill_ratio(val_metrics, chunk_base["standstill"]))
     monitored = history.history[MONITOR]
     # best_epoch = index of the best check (= the real epoch for normal runs, as before)
     cfg.update(epochs_run=len(monitored), best_epoch=int(np.argmin(monitored)) + 1,
@@ -325,6 +352,7 @@ def train(args):
                                 "state_layers": args.state_layers,
                                 "wm_mixer_blocks": args.wm_mixer_blocks,
                                 "chunk": args.chunk, "history": args.history,
+                                "absolute": args.absolute, "loss": args.loss,   # NEW (Phase 2)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"],
                                 "best_epoch": cfg["best_epoch"],
@@ -359,12 +387,15 @@ def eval_only(args):
     val = data.load_split("val", root=root, stats=stats, quat_ref=quat_ref,
                           episodes=episodes_for("val", cfg["max_episodes"], root),
                           chunk=cfg.get("chunk"),   # runs before E8: no "chunk" key
-                          keep_ranges=keep_ranges, history=run_history(cfg))
+                          keep_ranges=keep_ranges, history=run_history(cfg),
+                          absolute=bool(run_absolute(cfg)))   # NEW (Phase 2); older runs: off
     model = build_model(cfg, stats)
     model.load_weights(str(out / "best.weights.h5"))
     val_metrics = evaluate(model, val, stats, cfg["batch_size"], root, delta_factor(cfg, stats),
                            keep_ranges, glitch_thr)
     chunk_base = chunk_baseline_metrics(val, stats, root) if cfg.get("chunk") else None
+    if run_absolute(cfg):   # NEW (Phase 2): as in train()
+        val_metrics.update(metrics.standstill_ratio(val_metrics, chunk_base["standstill"]))
     model_mse, copy_mse = val_metrics["next_state_mse"], val_metrics["next_state_mse_copy"]
     copy_line = (f"next_state_mse: model {model_mse:.3g} vs copy_state {copy_mse:.3g} "
                  f"(model / copy = {model_mse / copy_mse:.2f})")

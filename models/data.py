@@ -511,7 +511,7 @@ def cached_frames(split, episodes, camera=CAMERA, size=IMG_SIZE, root=ROOT, cach
 # --- F: many episodes (a whole split) ---
 def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episodes=None,
                use_cache=True, cache_dir=CACHE_DIR, quat_ref=None, with_frames=True, chunk=None,
-               keep_ranges=None, history=False):
+               keep_ranges=None, history=False, absolute=False):
     """Load every episode of a split ("train" or "val") into flat arrays.
 
     Each frame is stored once (uint8). `pair_index` lists the positions t whose
@@ -532,8 +532,13 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
     `history=True` (D3): the split carries "history" (N, state_dim + action_dim) float32, the
     scaled h(t) at every pair row (needs stats["history_scale"]), for get_pairs, and
     "n_history_fallback" (pairs whose Δs / Δa fell back to 0).
+    NEW (Phase 2) `absolute=True` (needs `chunk`): the split carries the marker "absolute", and
+    get_pairs gives the full model the state-only R1-C inputs and target: anchor_input =
+    a_n(t-1) and the absolute chunk a_n(t+i) (chunk_absolute_targets) instead of the offsets.
     """
     check_split(split)
+    if absolute and chunk is None:
+        raise ValueError("absolute=True needs chunk (the absolute chunk a_n(t..t+k-1))")
     from_cache = with_frames and use_cache and episodes is None
     if episodes is None:
         episodes = get_split_episodes(split, root)
@@ -591,6 +596,7 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
         "skipped_episodes": skipped,      # episodes dropped: no video for `camera`
         "stats": stats,
         **({} if chunk is None else {"chunk_factor": chunk_factor(stats)}),   # E8: (k, action_dim)
+        **({"absolute": True} if absolute else {}),   # NEW (Phase 2): marker for get_pairs
     }
     if history:   # NEW (history): h(t) / scale at the pair rows (other rows are never read)
         h, ok_s, ok_a = history_changes(out, keep_ranges)
@@ -646,6 +652,9 @@ def get_pairs(data, idx):
     }
     if "chunk_factor" in data:   # E8: the actor imitates the chunk offsets instead
         targets["action_output"] = chunk_targets(data, t)
+    if data.get("absolute"):     # NEW (Phase 2): R1-C, a_n(t-1) in, the absolute chunk out
+        inputs["anchor_input"] = chunk_anchors(data, t)[0]
+        targets["action_output"] = chunk_absolute_targets(data, t)
     if "history" in data:        # NEW (history): [Δs(t), Δa(t-1)] / scale
         inputs["history_input"] = data["history"][t]
     return inputs, targets

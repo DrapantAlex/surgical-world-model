@@ -34,7 +34,13 @@ def evaluate(model, val, stats, batch_size, root, factor=None, keep_ranges=None,
     t = val["pair_index"]
     physical = metrics.has_tissue_lift_layout(root)   # else core metrics only, no "extra/"
     state_names, action_names = data.feature_names(root)
-    if "chunk_factor" in val:   # E8: offsets in option-C units, per step, in mm / deg
+    if val.get("absolute"):   # NEW (Phase 2): absolute a_n(t+i) -> option-C offsets, R0's target
+        anchor_n = data.chunk_anchors(val, t)[0]
+        pred = data.absolute_to_offsets(np.concatenate(pred_action), anchor_n, val["chunk_factor"])
+        true = data.chunk_targets(val, t)
+        m = metrics.chunk_metrics(pred, true, anchor_n, stats, action_names)
+        m.update(metrics.copycat_metrics(pred, true, anchor_n, stats, action_names))   # copycat/...
+    elif "chunk_factor" in val:   # E8: offsets in option-C units, per step, in mm / deg
         m = metrics.chunk_metrics(np.concatenate(pred_action), np.concatenate(true_action),
                                   data.chunk_anchors(val, t)[0], stats, action_names)
     else:

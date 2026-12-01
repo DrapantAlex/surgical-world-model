@@ -4,6 +4,7 @@ from tensorflow import keras
 from tensorflow.keras import layers
 
 from models.encoders import build_encoder
+from models.state_only import FixedScale   # NEW (Phase 2): the R1-C head's ÷F (no weights)
 
 IMG_H, IMG_W = 224, 224
 LANG_DIM = 512
@@ -15,7 +16,7 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
                             latent_dim=LATENT_DIM, encoder="simple_cnn",
                             freeze_encoder=False, unfreeze_last_n=0, delta_factor=None,
                             action_chunk=None, state_skip=False, state_layers=1, init_seed=0,
-                            wm_mixer_blocks=0, history_dim=0):
+                            wm_mixer_blocks=0, history_dim=0, absolute=None, chunk_factor=None):
     # NEW (E7): delta_factor = data.state_delta_factor(stats) -> the state head predicts the
     #   change f (in Δ/scale units) and next_state = state + delta_factor * f; None = original
     # NEW (E8): action_chunk = k -> the actor predicts k offsets from a(t-1), shape (k, action_dim)
@@ -31,8 +32,21 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
     #   Dense of the state head and the latent Dense get history_dim more input rows. Glorot's
     #   limit depends on fan_in, so those three kernels start different from 1a; every other
     #   weight starts identical (each initialiser draw takes one seed, whatever its shape).
+    # NEW (Phase 2): absolute="skip-offset" -> the state-only R1-C actor head (state_only.py):
+    #   anchor_input = a_n(t-1) is one more Input, in the ACTOR's concat after the language and
+    #   before h(t) (the order of state_only.py); the zero-initialised Dense outputs the change in
+    #   option-C units, FixedScale divides it by chunk_factor F (required), and a_n(t-1) is added
+    #   back: action_output = a_n(t+i) = a_n(t-1) + Δ̂_C / F, so the untrained actor is exactly
+    #   stand-still. Needs action_chunk. The WM branch is unchanged (action_input = a(t), no
+    #   anchor). The zeros initialiser draws no seed, so the layers created after it (WM, decoder)
+    #   start different from a run without the option. None = the graphs above, unchanged.
     if history_dim < 0:
         raise ValueError(f"history_dim must be >= 0, got {history_dim}")
+    if absolute not in (None, "skip-offset"):
+        raise ValueError(f"absolute must be None or 'skip-offset', got {absolute!r}")
+    if absolute and (action_chunk is None or chunk_factor is None):
+        raise ValueError("absolute='skip-offset' needs action_chunk and chunk_factor "
+                         "(data.chunk_factor(stats))")
     if state_skip and delta_factor is not None:
         raise ValueError("state_skip and delta_factor are two different state heads: choose one")
     if state_layers < 1:
@@ -47,7 +61,9 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
     state_input = keras.Input(shape=(state_dim,), name="state_input")
     language_input = keras.Input(shape=(lang_dim,), name="language_input")
     action_input = keras.Input(shape=(action_dim,), name="action_input")
-    history = ([keras.Input(shape=(history_dim,), name="history_input")]   # NEW (history)
+    anchor = ([keras.Input(shape=(action_dim,), name="anchor_input")]       # NEW (Phase 2)
+              if absolute else [])
+    history =([keras.Input(shape=(history_dim,), name="history_input")]   # NEW (history)
                if history_dim > 0 else [])
 
     # --- B: visual encoder (CHANGED: chosen by name; "simple_cnn" = the original 4 convs) ---
@@ -57,10 +73,20 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
 
     # --- C: actor branch (sizes only) ---
     actor_features = layers.Concatenate()(
-        [encoded_img, state_input, language_input] + history)   # NEW (history): + h(t)
+        [encoded_img, state_input, language_input]
+        + anchor + history)   # NEW (Phase 2): + a_n(t-1); NEW (history): + h(t)
     a_x = layers.Dense(256, activation="relu")(actor_features)
     if action_chunk is None:
         action_output = layers.Dense(action_dim, name="action_output")(a_x)
+    elif absolute:
+        # NEW (Phase 2): the R1-C head, as state_only.py (same layer names): Δ̂_C zero-initialised,
+        #   ÷F to z-units, + a_n(t-1) repeated k times
+        a_x = layers.Dense(action_chunk * action_dim, kernel_initializer="zeros",
+                           bias_initializer="zeros", name="action_chunk")(a_x)
+        delta = layers.Reshape((action_chunk, action_dim), name="action_change")(a_x)
+        delta = FixedScale(chunk_factor, name="offset_to_z")(delta)
+        repeated = layers.RepeatVector(action_chunk, name="anchor_repeat")(anchor[0])
+        action_output = layers.Add(name="action_output")([repeated, delta])
     else:
         # NEW (E8): one Dense for the whole chunk, then (k, action_dim); same name for the loss
         a_x = layers.Dense(action_chunk * action_dim, name="action_chunk")(a_x)
@@ -141,7 +167,7 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
         name="next_image_output")(dec)
 
     return keras.Model(
-        inputs=[image_input, state_input, language_input, action_input] + history,
+        inputs=[image_input, state_input, language_input, action_input] + anchor + history,
         outputs=[action_output, next_state_output, next_image_output],
         name="actor_world_model")
 

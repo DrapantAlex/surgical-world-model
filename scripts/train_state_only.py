@@ -45,7 +45,7 @@ from models.callbacks import (AliasLogs, CheckMonitor, ConstantLogs, EpochTimer,
 from models.evaluation import chunk_baseline_metrics, comparison_table
 from models.references import (absolute_reference_huber, constvel_huber, standstill_huber,
                                trainmean_huber)
-from models.run_config import (OUTPUTS, check_schedule, episodes_for, git_commit,
+from models.run_config import (LOSSES, OUTPUTS, check_schedule, episodes_for, git_commit,
                                prepare_stats, save_json)
 from models.state_only import ABSOLUTE, HIDDEN, Z_LOSS, build_state_only_actor, offset_loss
 from scripts.analysis.check_orientation_error import check_run
@@ -54,10 +54,7 @@ from scripts.train import WANDB_PROJECT
 MONITOR_E2 = "val_loss"                 # old E2: one output only, the loss IS the action loss
 MONITOR = "val_action_output_loss"      # NEW (B): the same value under train.py's name (AliasLogs)
 ALIASES = {"action_output_loss": "loss", "action_output_huber": "huber"}   # NEW (B)
-# NEW (experiment 3): --loss -> (compiled loss class, element-wise function with a mean over
-# the last axis); huber = the actor loss of scripts/train.py
-LOSSES = {"huber": (keras.losses.Huber, keras.losses.huber),
-          "l1": (keras.losses.MeanAbsoluteError, keras.losses.mae)}   # mae = mean_absolute_error
+# NEW (experiment 3): --loss -> LOSSES (models/run_config.py since Phase 2: shared with train.py)
 
 
 # --- A: command line ---

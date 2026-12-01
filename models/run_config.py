@@ -20,6 +20,7 @@ from tensorflow import keras
 
 from models import data
 from models.simple_world_model.swm import build_actor_world_model
+from models.state_only import offset_loss
 
 # --- A: fixed choices needed to rebuild a run ---
 # the action weight is fixed; the two world-model weights are only the DEFAULTS of
@@ -27,6 +28,11 @@ from models.simple_world_model.swm import build_actor_world_model
 LOSS_WEIGHTS = {"action_output": 1.0, "next_state_output": 1.0, "next_image_output": 0.1}
 DELTA_FLOOR_C = 0.25   # --state-delta: scale = max(median|Δ|, DELTA_FLOOR_C * mean|Δ|) per dim
 CHUNK_FLOOR_C = 0.25   # --chunk: scale = max(median, CHUNK_FLOOR_C * mean) of each group's offset norm
+# --loss -> (compiled loss class, element-wise function with a mean over the last axis); huber =
+# the actor loss of every run before experiment 3. Moved here from scripts/train_state_only.py
+# (Phase 2), unchanged: scripts/train.py and build_model need it too.
+LOSSES = {"huber": (keras.losses.Huber, keras.losses.huber),
+          "l1": (keras.losses.MeanAbsoluteError, keras.losses.mae)}   # mae = mean_absolute_error
 OUTPUTS = Path("outputs")
 REPO = Path(__file__).resolve().parents[1]   # models/run_config.py -> the repo root
 
@@ -82,6 +88,14 @@ def run_history(cfg):
     """History inputs on? Runs saved before --history: off."""
     return cfg.get("history", False)
 
+def run_absolute(cfg):
+    """NEW (Phase 2): the actor head ("skip-offset" = R1-C); runs saved before the option: None."""
+    return cfg.get("absolute")
+
+def run_loss(cfg):
+    """NEW (Phase 2): the actor loss (a key of LOSSES); runs saved before the option: "huber"."""
+    return cfg.get("loss", "huber")
+
 
 # --- C: model, losses and metrics as compiled for training ---
 def scaled_huber(factor):
@@ -116,6 +130,14 @@ def state_dim_metrics(state_names):
 def build_model(cfg, stats):
     state_dim, action_dim = data.feature_dims(dataset_root(cfg))
     factor = delta_factor(cfg, stats)
+    # NEW (Phase 2): the actor head and loss. skip-offset: the absolute output, trained on the
+    #   option-C offsets (offset_loss: (â - a) * F, a(t-1) cancels) with the run's loss; the
+    #   logged "huber" metric is option-C Huber, as in every E8 run. Otherwise: LOSSES[loss]()
+    #   on the target as before (huber = Huber(), the loss of every older run).
+    absolute, (loss_class, loss_fn) = run_absolute(cfg), LOSSES[run_loss(cfg)]
+    F = data.chunk_factor(stats) if absolute else None
+    action_loss = offset_loss(F, loss_fn) if absolute else loss_class()
+    action_huber = offset_loss(F) if absolute else keras.losses.huber
     model = build_actor_world_model(state_dim, action_dim,
                                     latent_dim=cfg["latent_dim"], encoder=cfg["encoder"],
                                     freeze_encoder=cfg["freeze_encoder"],
@@ -125,9 +147,10 @@ def build_model(cfg, stats):
                                     state_layers=cfg.get("state_layers", 1),   # 1b; older runs: 1
                                     init_seed=cfg.get("seed", 0),   # 1b/1c: seeds of the extra layers
                                     wm_mixer_blocks=cfg.get("wm_mixer_blocks", 0),   # 1c; older runs: 0
-                                    history_dim=state_dim + action_dim if run_history(cfg) else 0)
+                                    history_dim=state_dim + action_dim if run_history(cfg) else 0,
+                                    absolute=absolute, chunk_factor=F)   # NEW (Phase 2)
     model.compile(optimizer=keras.optimizers.Adam(learning_rate=cfg["lr"]),
-                  loss={"action_output": keras.losses.Huber(),
+                  loss={"action_output": action_loss,   # NEW (Phase 2): was keras.losses.Huber()
                         "next_state_output": "mse" if factor is None else scaled_huber(factor),
                         "next_image_output": "mse"},
                   loss_weights=loss_weights(cfg),
@@ -135,7 +158,7 @@ def build_model(cfg, stats):
                   # logs the LOSS as an unweighted mean of batch means, see standstill_huber;
                   # metrics are averaged per sample) and the per-dimension state error
                   metrics={"action_output":
-                           [keras.metrics.MeanMetricWrapper(keras.losses.huber, name="huber")],
+                           [keras.metrics.MeanMetricWrapper(action_huber, name="huber")],
                            "next_state_output":
                            state_dim_metrics(data.feature_names(dataset_root(cfg))[0]),
                            "next_image_output":
