@@ -21,8 +21,6 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 | `check_quaternion_sign.py` | Is the action quaternion sign consistent across episodes? | decision 10-20 → `--canonical-quaternion` |
 | `check_repeat_batches.py` | `--val-every`: does `.repeat()` give the same batches as plain passes? | diary 11-16 |
 | `check_val_every_weights.py` | `--val-every`: weights bitwise identical to a normal run after epoch 1? | diary 11-16 |
-| `check_wm_balance_equivalence.py` | (c): the balancing `train_step` vs Keras' on CPU: level 1 (Keras' step in the subclass) bitwise, level 2a (split vs combined gradient at step 0) ≤ 1e-5, level 2b (20 steps through the split path) ≤ 2× a 1-ulp control | — (experiment c, 11-23; diary entry to come) |
-| `check_wm_balance_push.py` | (c): for a `--wm-balance` run, the realised push of each balanced term at the best check on fresh train / val batches (mean, median, of means, Σ); band 0.2–0.45 (×ρ/0.3) on train | — (experiment c, 11-23; diary entry to come) |
 | `check_wm_off_gradient.py` | E6: with both WM weights at 0, no gradient reaches the encoder from the WM heads | decision 10-20 (E6) |
 
 ## Inspections (`look_*`): what do the data or the runs show?
@@ -32,7 +30,6 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 | `look_chunk_baselines.py` | E8: no-learning chunk predictors on val, before training | diary 10-29, E8 decision (not cited by name) |
 | `look_delta_predictability.py` | E7 D2: can the one-frame state change be predicted without the image? | diary 10-29; `experiment-comparison.md` §5 |
 | `look_delta_reference.py` | E7 D1: reference losses of the Δ head on train and val | diary 10-29 |
-| `look_encoder_gradients.py` | Encoder gradients of the actor, state and image losses (norms, weighted ratios, cosines, per layer) on 20 val + 20 train batches, best weights and untrained; checks that the weighted terms sum to the compiled loss's gradient (TF32 off) → `outputs/analysis/encoder_gradients/` | — (WM gradient share, 11-23; diary entry to come) |
 | `look_endo360.py` | endo360 checks 1–3: glitches, sample-and-hold, share of the error | diary 11-17 |
 | `look_frame_difference.py` | From which gap k does frame t − k clearly differ from frame t? | — (output in `outputs/analysis/frame_difference/`) |
 | `look_history_ablation.py` | History inputs: best weights of the `--history` runs evaluated with Δs, Δa or both zeroed (GPU; "full" vs `val_metrics.json` within 1e-4 relative) → `outputs/analysis/history_ablation/` | 11-20 (history experiment: which half of h(t) the actor uses) |
