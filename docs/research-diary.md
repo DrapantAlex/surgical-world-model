@@ -1591,3 +1591,37 @@ Per step in mm (position) [M]:
 
 - [ ] Seeds 1–2 for R1-C + L1 (then `scripts/compare_runs.py` over R0, R1-C, R1-C + L1).
 - [ ] Decide whether the actor of the full model (with the WM) moves to L1.
+
+### Addendum: Phase 2, the R1-C + L1 head in the image model (`...-skip-hist-wmoff-abs-skipoff-l1-val1000-seed0`)
+
+**Question:** with the best state-only head (R1-C + L1), does the image now help? Run = the old image + state + history run with the WM off (`--w-next-state 0 --w-next-image 0`, as `...-skip-hist-wmoff-val1000-seed0..2`), plus `--absolute skip-offset --loss l1`: the only differences from the old WM-off runs are the head and the loss. a(t−1) enters the actor MLP and the skip (option A: the exact port, so the comparison with the state-only bar changes one thing, the image). Checks before the run: untrained actor = a_n(t−1) exactly; untrained compiled loss = the L1 stand-still line exactly (smoke split); defaults: check_eval_unchanged UNCHANGED, B smoke identical (commit `9940a33`). [M]
+
+**In five lines**
+
+- **The new head helps the image model:** 1.514 mm vs 1.563–1.579 (old head, WM off, 3 seeds; −3.4 % vs their mean, outside their range), degrees 0.403 vs 0.415–0.421, 0.545× vs 0.550–0.561× stand-still. [M, one seed]
+- **But image + state is still worse than state only:** 1.514 vs 1.453 mm (+4.2 %), 0.403 vs 0.384° (+5 %), 0.545 vs 0.499× stand-still. **Decision rule → Phase 3** (augmentation → fewer image features → pretrained encoder). [M]
+- **The gap is largest at step 1:** 0.252 vs 0.115× stand-still (0.104 vs 0.086 mm), where a(t−1) and Δa(t−1) almost give the answer; at step 16 0.657 vs 0.619. [M]
+- **Memorisation, unchanged by the head:** best check 8 = 1.75 epochs (old head: 1.5–1.75; state-only: 30.3). Train L1 falls all the way (0.833 → 0.367 at the stop, check 54), val rises from 0.643 to 0.931 (above its check-1 value, 0.762). [M]
+- **The image model moves less:** copycat position 0.80 vs 0.84 (state-only), rotation 0.56 vs 0.66. [M]
+
+| (all on the same 17,692 val pairs) | × stand-still | step 1 | step 16 | mm mean | mm step 1 | mm step 16 | deg mean | best check |
+|---|---|---|---|---|---|---|---|---|
+| **state-only R1-C + L1** (the bar) | **0.4989** | **0.115** | **0.619** | **1.453** | **0.086** | **2.872** | **0.384** | 30.3 epochs |
+| image R1-C + L1, WM off | 0.5449 | 0.252 | 0.657 | 1.514 | 0.104 | 2.959 | 0.403 | 1.75 epochs |
+| image, old head, WM off (seeds 0 / 1 / 2) | 0.559 / 0.550 / 0.561 | 0.24–0.27 | 0.66–0.67 | 1.572 / 1.563 / 1.579 | 0.111–0.114 | 3.03–3.06 | 0.415–0.421 | 1.5–1.75 epochs |
+| image, old head, WM on (seed 0) | 0.5550 | 0.257 | 0.669 | 1.579 | 0.113 | 3.051 | 0.417 | 1.53 epochs |
+
+Curve (L1 units, stand-still line 1.053; one check = 1,000 batches, one epoch = 4,582 batches) [M]:
+
+| check | 1 | 4 | **8 (best)** | 12 | 16 | 21 | 26 | 31 | 41 | 54 (stop) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| train L1 | 0.833 | 0.673 | 0.622 | 0.594 | 0.577 | 0.539 | 0.500 | 0.471 | 0.416 | 0.367 |
+| val L1 | 0.762 | 0.671 | **0.643** | 0.645 | 0.679 | 0.745 | 0.784 | 0.806 | 0.889 | 0.931 |
+
+**Reading:** the head fixes what the actor optimises (the same gain direction as in state-only), not the overfitting. Same head, same loss: state-only does not memorise (gap 0.037 at the end), the image model does (gap 0.56), so the image input is what lets the network memorise the training episodes. [M for the gaps; H for the mechanism] The step-1 gap fits this: the image model uses a(t−1) and Δa(t−1) less well than state-only, as if image features that recognise the episode take over. [H]
+
+**Limits:** one seed of the new run (the old head has three); the best check is chosen by the L1 val loss (option-C Huber at its best: check 12, 0.536× stand-still, so the choice of checkpoint matters little).
+
+**Next (Phase 3 / M1):** `--augment` (commit `4819e3a`): random zoom 1–1/0.95, rotation ±5°, UMI colour jitter with hue 0.02, training frames t and t+1 with the same parameters, val untouched; `scripts/analysis/look_augmentation.py` (checks + PNGs). Pipeline cost 26 → 73 ms per batch (smoke: +31 % time per check).
+
+- [ ] Phase 3 run: this run + `--augment`, seed 0. Watch: the best check (later than 8?), the train/val gap, mm at step 1 (0.104 → toward 0.086?).
