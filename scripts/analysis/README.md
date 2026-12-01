@@ -28,6 +28,7 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 | Script | What it does | Supports |
 |---|---|---|
 | `look_absolute_actor.py` | R0 (B, offsets) vs R1 / R1-C / R2 (`--absolute skip / skip-offset / direct`) on the state-only actor: every run's best weights on its own val pairs, absolute predictions converted to option-C offsets; × stand-still per step, mm, degrees and the copycat motion ratio (predicted ÷ true move), next to stand-still and constant velocity. Self-check vs each run's `val_metrics.json` (≤ 1e-3 relative: exact on the A100, 3.5e-4 on CPU from TF32) → `outputs/analysis/absolute_actor/` | — (absolute actor, 12-01; diary entry to come) |
+| `look_augmentation.py` | Phase 3 `--augment`: a few train pairs (first episodes, decoded directly) with N augmentations each (t \| t+1, same parameters) and one frame with each parameter at its bound; checks identity, shared t/t+1 parameters, stateless seeds, range [0, 1] (exit 1 on failure) → `outputs/analysis/augmentation/` | — (Phase 3 / M1, 12-01) |
 | `look_chunk_baselines.py` | E8: no-learning chunk predictors on val, before training | diary 10-29, E8 decision (not cited by name) |
 | `look_delta_predictability.py` | E7 D2: can the one-frame state change be predicted without the image? | diary 10-29; `experiment-comparison.md` §5 |
 | `look_delta_reference.py` | E7 D1: reference losses of the Δ head on train and val | diary 10-29 |

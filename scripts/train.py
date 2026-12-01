@@ -23,6 +23,7 @@ The test split is never loaded.
   python -m scripts.train ... --history       # + [Δs(t), Δa(t-1)] as input to both branches
   python -m scripts.train ... --chunk 16 --absolute skip-offset --loss l1
                                               # Phase 2: the state-only R1-C + L1 actor head
+  python -m scripts.train ... --augment       # Phase 3: augment the TRAINING frames (t and t+1)
 """
 import argparse
 import json
@@ -35,7 +36,7 @@ import tensorflow as tf
 import wandb
 from tensorflow import keras
 
-from models import data, metrics
+from models import augment, data, metrics
 from models.callbacks import (CheckMonitor, ConstantLogs, EpochTimer, StateGroupLogs,
                               TrainingProgress, WandbLogger, timeline_callback)
 from models.encoders import ENCODERS
@@ -110,6 +111,9 @@ def parse_args():
                         "on the option-C offsets")
     p.add_argument("--loss", choices=list(LOSSES), default="huber",       # NEW (Phase 2)
                    help="the actor loss (huber = every earlier run)")
+    p.add_argument("--augment", action="store_true",                     # NEW (Phase 3)
+                   help="augment the TRAINING frames t and t+1 with the same random zoom, "
+                        "rotation and colour jitter (models/augment.py); val never")
     p.add_argument("--keep-ranges", default=None,
                    help="CSV episode, first_visible, last_visible: use only those frames for "
                         "pairs and statistics (copied into the run folder, with its hash)")
@@ -205,8 +209,8 @@ def train(args):
     # identical to old runs (checked bitwise: scripts/analysis/check_val_every_weights.py), later
     # epochs see a different but equally random order.
     train_ds = make_dataset(train_split, args.batch_size, shuffle=True, seed=args.seed,
-                            repeat=bool(args.val_every))
-    val_ds = make_dataset(val, args.batch_size, shuffle=False)
+                            repeat=bool(args.val_every), augment=args.augment)   # NEW (Phase 3)
+    val_ds = make_dataset(val, args.batch_size, shuffle=False)   # never augmented
 
     # model + full configuration, saved before training starts
     cfg = {k: v for k, v in vars(args).items() if k != "eval_only"}
@@ -263,6 +267,7 @@ def train(args):
     cfg.update(
         freeze=freeze_label(cfg), monitor=MONITOR, loss_weights=loss_weights(cfg),
         wm_mixer_kernel=WM_MIXER_KERNEL,   # 1c: fixed in swm.py, recorded with every run
+        augment_config=augment.CONFIG if args.augment else None,   # NEW (Phase 3): the fixed values
         params_total=int(model.count_params()),
         params_trainable=int(sum(np.prod(w.shape) for w in model.trainable_weights)),
         n_train_pairs=int(len(train_split["pair_index"])), n_val_pairs=int(len(val["pair_index"])),
@@ -353,6 +358,7 @@ def train(args):
                                 "wm_mixer_blocks": args.wm_mixer_blocks,
                                 "chunk": args.chunk, "history": args.history,
                                 "absolute": args.absolute, "loss": args.loss,   # NEW (Phase 2)
+                                "augment": args.augment,                        # NEW (Phase 3)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"],
                                 "best_epoch": cfg["best_epoch"],

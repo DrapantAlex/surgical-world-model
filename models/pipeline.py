@@ -7,6 +7,7 @@ model sees exactly the same pairs as the overfit test and the baselines.
 import numpy as np
 import tensorflow as tf
 
+from models import augment as aug
 from models.data import get_pairs
 
 TARGET_KEYS = ("action_output", "next_state_output", "next_image_output")
@@ -14,11 +15,14 @@ TARGET_KEYS = ("action_output", "next_state_output", "next_image_output")
 # for this split (image, state, language, action; + history_input when the split has it).
 
 
-def make_dataset(split, batch_size, shuffle=False, seed=0, repeat=False):
+def make_dataset(split, batch_size, shuffle=False, seed=0, repeat=False, augment=False):
     """Batches of (inputs, targets) dicts over split["pair_index"].
     shuffle=True: a new (seeded) order every epoch; shuffle=False: fixed order.
     repeat=True: the passes one after another, endless (for --val-every: Keras
-    steps_per_epoch then cuts this stream into checks of N batches)."""
+    steps_per_epoch then cuts this stream into checks of N batches).
+    NEW (Phase 3) augment=True (training only): models/augment.py on image_input and
+    next_image_output, the same parameters for both, from the stateless seed (seed, batch
+    number); False: the pipeline below exactly as before."""
     pair_index = split["pair_index"].astype(np.int64)
     input_keys = tuple(get_pairs(split, pair_index[:1])[0])   # in get_pairs' order
 
@@ -47,4 +51,17 @@ def make_dataset(split, batch_size, shuffle=False, seed=0, repeat=False):
     if repeat:   # NEW: after batch, so every pass keeps its own (smaller) last batch
         ds = ds.repeat()
     ds = ds.map(tf_batch, num_parallel_calls=tf.data.AUTOTUNE)
+    if augment:   # NEW (Phase 3): after get_pairs, so get_pairs and val never change
+        # batch number i counts every batch of this iterator (with repeat: across passes, so
+        # never the same parameters twice; without repeat it restarts each epoch, but the
+        # reshuffled pairs then meet different parameters)
+        def augment_batch(i, xy):
+            x, y = xy
+            p = aug.sample_params(tf.shape(x["image_input"])[0],
+                                  tf.stack([tf.constant(seed, tf.int64), i]))
+            x, y = dict(x), dict(y)
+            x["image_input"], y["next_image_output"] = aug.augment_pair(
+                x["image_input"], y["next_image_output"], p)
+            return x, y
+        ds = ds.enumerate().map(augment_batch, num_parallel_calls=tf.data.AUTOTUNE)
     return ds.prefetch(tf.data.AUTOTUNE)
