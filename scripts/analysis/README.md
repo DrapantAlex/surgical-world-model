@@ -46,6 +46,9 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 
 | Script | What it does | Supports |
 |---|---|---|
+| `plot_action_distributions.py` | Action ID card: the actor's chunk offsets a(t+k−1) − a(t−1) per dim in three units (raw, z-scored, chunk-scaled); histograms per group (position / quaternion) at chosen steps, and the median and p25–p75 of \|target\| at every horizon step k. Absolute actions a(t): train vs val histograms, per-episode ranges with the between-episode share of the variance, and RMS(offset) / std(a) per step (could the absolute value be the target?). Train + val tables only, the run's own stats → `outputs/analysis/action_distributions/` | — (notes, action ID card, 11-26) |
+| `plot_state_distributions.py` | State ID card: absolute s(t) train vs val, per-episode ranges with the between-episode share, the one-frame change Δs in raw / z units (= the next-state error at init with `--state-skip`) / the E7 median ruler, and each joint's motion ÷ spread and share of the copy-state MSE. Train + val tables only, the run's own stats → `outputs/analysis/state_distributions/` | — (notes, state ID card, 11-26) |
+| `plot_image_distributions.py` | Image ID card, on a few evenly spaced episodes per split (decoded directly, the frame cache is never read or built): pixel values and per-frame brightness train vs val, three example pairs (small / median / large change), the one-frame change Δx and the per-pair copy-frame MSE, maps of where the image varies and changes, and the val MSE of reference predictors (constant 0.5, train mean image, copy frame) next to the trained model → `outputs/analysis/image_distributions/` | — (notes, image ID card, 11-26) |
 | `plot_step1_summary.py` | Step 1 (1a, 1b, 1c) curves from `history.csv`: KUKA ÷ copy, image ÷ copy_frame, actor Huber → `outputs/analysis/step1_summary/` | — (notes, step 1) |
 
 ## Reports (`report_*`): generated documentation
@@ -57,6 +60,7 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 ## Shared code
 
 Some scripts import from others; move or rename them together:
+`plot_action_distributions` → `plot_state_distributions`, `plot_image_distributions`;
 `look_state_delta` → `look_chunk_baselines`, `look_delta_reference`, `look_delta_predictability`;
 `look_delta_reference` → `look_delta_predictability`;
 `look_standstill_baseline` → `look_frame_difference`, `look_static_vs_moving`;
