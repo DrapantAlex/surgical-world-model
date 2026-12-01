@@ -1519,6 +1519,35 @@ Per step in mm (position) [M]:
 
 ### Next steps
 
-- [ ] R1-C, seed 0; same evaluation table (`look_absolute_actor`).
+- [x] R1-C, seed 0; same evaluation table (`look_absolute_actor`): see the addendum.
 - [ ] Seeds 1–2 for R1-C and R1.
-- [ ] Short write-up for Michael: the R0/R1/R2 table, the two lessons, R1-C.
+- [x] Short write-up for Michael: the R0/R1/R2 table, the two lessons, R1-C.
+
+### Addendum: R1-C (`...-abs-skipoff-seed0`)
+
+**R1-C** = R1's architecture (a_n(t−1) input + skip, zero-initialised head, absolute output), with the head in option-C units and ÷F before the skip (`--absolute skip-offset`), trained on R0's loss: Huber on (â(t+i) − a(t−1)) · F. a(t−1) cancels, so it is R0's loss and R0's head units with the a(t−1) input added. Checks: untrained = stand-still exactly; its untrained compiled loss = R0's stand-still line exactly (0.4957532 on the smoke split); the anchor cancels within 1.1·10⁻⁴ (float32 rounding, as in R0's own target). [M]
+
+**In five lines**
+
+- **R1-C = R0: 0.5006× stand-still**, against R0's seeds 0.5015 / 0.5012 / 0.5007; mm 1.478 (R0: 1.476–1.489), degrees 0.387 (R0: 0.386–0.387). **An absolute output costs nothing** with the skip and R0's loss. [M, one seed]
+- **Same step profile as R0** (step 1: 0.117 vs 0.120; step 16: 0.621 vs 0.623) and the same copycat ratios (position 0.86 vs 0.85, rotation 0.70 vs 0.67). [M]
+- **So R1's +32 % came entirely from the z-unit loss**, not from the absolute output or the a(t−1) input: R1 and R1-C differ only in the loss and the head's units. [M, by elimination]
+- **R1's early memorisation came from the loss too:** R1-C's best check is at 19.6 epochs (R1: 3.7, R0: 22.3), gap at the best check 0.036 (R0: 0.034). A small trend remains: train ≈ 0.008 lower than R0 at every check, gap at check 136 0.057 vs 0.046. [M; H that a(t−1) adds a little memorisation, one seed]
+- **R1-C does not fix the loss scale:** its loss is in R0's units (≈ 0.39), still ≈ 2,000–3,000× the WM losses. The units are a weighting: R1-C's loss = z-unit error × F per step and dim, i.e. "absolute target + per-step-weighted loss" = R0's loss. The WM scale must be handled by the loss weights, not by the action units. [M for the values; the rest is algebra]
+
+| (all on the same 17,692 val pairs) | × stand-still | step 1 | step 16 | mm mean | deg mean | best check | gap at best |
+|---|---|---|---|---|---|---|---|
+| R0 offsets (seeds 0 / 1 / 2) | 0.5015 / 0.5012 / 0.5007 | 0.120 | 0.623 | 1.477 / 1.489 / 1.476 | 0.387 / 0.387 / 0.386 | 22.3 epochs | 0.034 |
+| R1 absolute, skip, z-unit loss | 0.6623 | 0.569 | 0.711 | 1.531 | 0.470 | 3.7 epochs | 0.046 (z) |
+| R2 absolute, direct, z-unit loss | 1.5529 | 5.128 | 0.931 | 1.776 | 0.649 | 13.7 epochs | 0.090 (z) |
+| **R1-C** absolute, skip, R0's loss | **0.5006** | **0.117** | **0.621** | **1.478** | **0.387** | 19.6 epochs | 0.036 |
+
+**Huber regime (the reason R1 and R1-C differ):** in z-units 0.01 % of R1's errors exceed Huber's δ = 1 (RMS 0.059): the loss is MSE, and steps 1–4 are 2.3 % of it. In option-C units 11.4 % of the errors are in Huber's linear part (RMS 1.9, max 170): Huber's robustness is active, and steps 1–4 are 16.4 % of the loss. [M]
+
+**Limits:** one seed for R1-C (the R1-C − R0 difference, −0.0009, is the size of R0's seed spread, 0.0008: "equal", not "better"); the memorisation trend needs seeds 1–2; R1/R2's best check was chosen in z-units (R1-C's in R0's units, like R0).
+
+**Decisions (evening):** experiment 3 = R1-C + L1 (`--loss l1`); experiment 4 = the rotation (4a per-dimension chunk scale, 4b 6D rotation), plan first.
+
+- [ ] Seeds 1–2 for R1-C and R1.
+- [ ] Experiment 3: R1-C + L1, seed 0.
+- [ ] Experiment 4: plan (4a, 4b).
