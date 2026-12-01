@@ -28,16 +28,17 @@ class FixedScale(layers.Layer):
         return x / self.factor
 
 
-def offset_huber(factor):
+def offset_loss(factor, base=keras.losses.huber):
     """NEW (absolute, R1-C): R0's loss on an absolute prediction. y_true = a_n(t+i), y_pred =
-    â_n(t+i), both z-units; Huber on (â - a) * F = Huber on (Δ̂_C - offset_C): a(t-1) cancels.
-    The difference is taken BEFORE scaling (two near-equal z-values, then x F). Per-element
-    mean over the last axis, as keras.losses.huber, so the compiled loss = R0's Huber()."""
+    â_n(t+i), both z-units; base on (â - a) * F = base on (Δ̂_C - offset_C): a(t-1) cancels.
+    The difference is taken BEFORE scaling (two near-equal z-values, then x F). base = an
+    element-wise Keras loss with a mean over the last axis (keras.losses.huber: R0's Huber();
+    NEW (experiment 3) keras.losses.mae: L1), so the compiled loss = R0's."""
     F = np.asarray(factor, np.float32)
     def loss(y_true, y_pred):
         d = (y_pred - y_true) * F
-        return keras.losses.huber(keras.ops.zeros_like(d), d)
-    loss.__name__ = "offset_huber"
+        return base(keras.ops.zeros_like(d), d)
+    loss.__name__ = f"offset_{base.__name__}"
     return loss
 
 

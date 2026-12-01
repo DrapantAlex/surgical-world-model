@@ -98,38 +98,42 @@ def state_group_metrics(pred_state, split, names, keep_ranges, thresholds):
             m[f"{key}/{who}_mse_noglitch"] = float(err[~bad].mean()) if (~bad).any() else float("nan")
     return m
 
-def trainmean_huber(train, val):
+def trainmean_huber(train, val, loss=None):
     """E8: val action loss of the input-free rule "always predict the mean TRAIN chunk target"
     (normalised units), with the compiled Huber() like standstill_huber. The bar a model must
-    beat to show that it uses its inputs (not only the average drift)."""
+    beat to show that it uses its inputs (not only the average drift).
+    NEW (experiment 3): loss = another compiled loss (--loss l1); None = Huber(), as before."""
     mean = data.chunk_targets(train, train["pair_index"]).astype(np.float64).mean(axis=0)
     true = data.chunk_targets(val, val["pair_index"])
-    return float(keras.losses.Huber()(true, np.broadcast_to(mean, true.shape).astype(np.float32)))
+    return float((loss or keras.losses.Huber())(true, np.broadcast_to(mean, true.shape).astype(np.float32)))
 
-def standstill_huber(val):
+def standstill_huber(val, loss=None):
     """E8: val action loss of stand-still (every offset 0): the compiled Huber() on all val
     chunk targets at once = the mean over every pair. Note: Keras logs val losses as the
     UNWEIGHTED mean of the batch means (the batch size is None in our tf.data graph), so the
-    partial last batch is over-weighted; logged curves can differ from this line by ~1e-4."""
+    partial last batch is over-weighted; logged curves can differ from this line by ~1e-4.
+    NEW (experiment 3): loss as in trainmean_huber."""
     true = data.chunk_targets(val, val["pair_index"])   # the get_pairs target, no frames
-    return float(keras.losses.Huber()(true, np.zeros_like(true)))
+    return float((loss or keras.losses.Huber())(true, np.zeros_like(true)))
 
-def constvel_huber(val, stats):
+def constvel_huber(val, stats, loss=None):
     """Val action loss of constant velocity, offset_i = (i+1) x (a(t-1) - a(t-2)), in the
     option-C target units, with the compiled Huber() like standstill_huber. The prediction
     is metrics.chunk_baselines on data.chunk_anchors (velocity 0 where t-2 is not in t's
     episode): the same functions as chunk_baselines.json, so both always agree. The rule
-    that uses the last command change (the --history experiment's actor bar)."""
+    that uses the last command change (the --history experiment's actor bar).
+    NEW (experiment 3): loss as in trainmean_huber."""
     t = val["pair_index"]
     true = data.chunk_targets(val, t)
     pred = metrics.chunk_baselines(*data.chunk_anchors(val, t), stats)["constvel"]
-    return float(keras.losses.Huber()(true, pred.astype(np.float32)))
+    return float((loss or keras.losses.Huber())(true, pred.astype(np.float32)))
 
-def absolute_reference_huber(train, val, stats):
+def absolute_reference_huber(train, val, stats, loss=None):
     """NEW (absolute): the three E8 reference lines (standstill_huber, trainmean_huber,
     constvel_huber) for an --absolute run, in ITS loss units: the compiled Huber() on the
     z-scored absolute chunk a_n(t+i). The same predictions as the E8 lines, converted with
-    data.offsets_to_absolute; stand-still is a_n(t-1) itself (offset 0 -> the anchor exactly)."""
+    data.offsets_to_absolute; stand-still is a_n(t-1) itself (offset 0 -> the anchor exactly).
+    NEW (experiment 3): loss as in trainmean_huber."""
     t = val["pair_index"]
     anchor, prev = data.chunk_anchors(val, t)
     F = val["chunk_factor"]
@@ -137,6 +141,6 @@ def absolute_reference_huber(train, val, stats):
     mean_off = data.chunk_targets(train, train["pair_index"]).astype(np.float64).mean(axis=0)
     offsets = {**metrics.chunk_baselines(anchor, prev, stats),             # standstill, constvel
                "trainmean": np.broadcast_to(mean_off, (len(t),) + mean_off.shape)}
-    return {who: float(keras.losses.Huber()(
+    return {who: float((loss or keras.losses.Huber())(
                 true, data.offsets_to_absolute(off, anchor, F).astype(np.float32)))
             for who, off in offsets.items()}

@@ -24,7 +24,10 @@ the evaluation converts the prediction back to option-C offsets, so val_metrics.
 keys, + ratio_standstill/... and copycat/... (scripts/analysis/look_absolute_actor.py: the
 same numbers for B's runs too).
 skip-offset (R1-C): R1's skip, but the head works in option-C units (÷F before the skip) and the
-loss is R0's (state_only.offset_huber): the logged loss and reference lines are B's units.
+loss is R0's (state_only.offset_loss): the logged loss and reference lines are B's units.
+NEW (experiment 3): --loss l1 trains with L1 instead of Huber (the same target and units);
+the reference lines are computed with the same loss. The evaluation stays B's (Huber x
+stand-still, mm, degrees), so runs with either loss are measured the same way.
 """
 import argparse
 import time
@@ -44,13 +47,17 @@ from models.references import (absolute_reference_huber, constvel_huber, standst
                                trainmean_huber)
 from models.run_config import (OUTPUTS, check_schedule, episodes_for, git_commit,
                                prepare_stats, save_json)
-from models.state_only import ABSOLUTE, HIDDEN, Z_LOSS, build_state_only_actor, offset_huber
+from models.state_only import ABSOLUTE, HIDDEN, Z_LOSS, build_state_only_actor, offset_loss
 from scripts.analysis.check_orientation_error import check_run
 from scripts.train import WANDB_PROJECT
 
 MONITOR_E2 = "val_loss"                 # old E2: one output only, the loss IS the action loss
 MONITOR = "val_action_output_loss"      # NEW (B): the same value under train.py's name (AliasLogs)
 ALIASES = {"action_output_loss": "loss", "action_output_huber": "huber"}   # NEW (B)
+# NEW (experiment 3): --loss -> (compiled loss class, element-wise function with a mean over
+# the last axis); huber = the actor loss of scripts/train.py
+LOSSES = {"huber": (keras.losses.Huber, keras.losses.huber),
+          "l1": (keras.losses.MeanAbsoluteError, keras.losses.mae)}   # mae = mean_absolute_error
 
 
 # --- A: command line ---
@@ -86,6 +93,9 @@ def parse_args():
                         "(a(t-1) + zero-initialised change: untrained = stand-still exactly), "
                         "direct = R2 (linear head), skip-offset = R1-C (R1's output trained "
                         "with B's offset loss); needs --chunk; default: offsets (B)")
+    p.add_argument("--loss", choices=list(LOSSES), default="huber",   # NEW (experiment 3)
+                   help="actor loss on the run's target: huber (default, as before) or l1; the "
+                        "reference lines are computed with the same loss")
     p.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
     args = p.parse_args()
     if args.val_every is not None and args.val_every <= 0:
@@ -144,14 +154,15 @@ def prepare_data(args, out):
                                  chunk=args.chunk, keep_ranges=keep_ranges, history=args.history)
               for s in ("train", "val")}
     reference_logs = {}
+    loss = LOSSES[args.loss][0]()   # NEW (experiment 3): the lines in the run's own loss
     if args.absolute in Z_LOSS:   # NEW (absolute): the same three lines, in the z-units of this loss
-        lines = absolute_reference_huber(splits["train"], splits["val"], stats)
+        lines = absolute_reference_huber(splits["train"], splits["val"], stats, loss)
         reference_logs = {f"val_action_output_loss_{who}": v for who, v in lines.items()}
     elif args.chunk:   # E8: stand-still, input-free mean train offset, constant velocity
-        reference_logs["val_action_output_loss_standstill"] = standstill_huber(splits["val"])
+        reference_logs["val_action_output_loss_standstill"] = standstill_huber(splits["val"], loss)
         reference_logs["val_action_output_loss_trainmean"] = trainmean_huber(splits["train"],
-                                                                             splits["val"])
-        reference_logs["val_action_output_loss_constvel"] = constvel_huber(splits["val"], stats)
+                                                                             splits["val"], loss)
+        reference_logs["val_action_output_loss_constvel"] = constvel_huber(splits["val"], stats, loss)
     return root, stats, keep_hash, splits, reference_logs
 
 
@@ -185,10 +196,12 @@ def main():
         print(f"--absolute {args.absolute}: untrained prediction = a_n(t-1) exactly on all "
               f"{len(pred0)} val pairs (stand-still)")
     monitor = MONITOR if new_mode(args) else MONITOR_E2
-    # the actor loss of scripts/train.py; NEW (absolute, R1-C): R0's loss on the absolute output
-    huber = offset_huber(F) if args.absolute == "skip-offset" else keras.losses.huber
+    # the actor loss of scripts/train.py (NEW (experiment 3): or L1, --loss);
+    # NEW (absolute, R1-C): R0's loss on the absolute output, via the offsets
+    loss_class, loss_fn = LOSSES[args.loss]
+    huber = offset_loss(F) if args.absolute == "skip-offset" else keras.losses.huber
     model.compile(optimizer=keras.optimizers.Adam(learning_rate=args.lr),
-                  loss=offset_huber(F) if args.absolute == "skip-offset" else keras.losses.Huber(),
+                  loss=offset_loss(F, loss_fn) if args.absolute == "skip-offset" else loss_class(),
                   # NEW (B): the exact per-pair Huber, as run_config.build_model (in the loss's units)
                   metrics=([keras.metrics.MeanMetricWrapper(huber, name="huber")]
                            if new_mode(args) else None))
@@ -298,6 +311,7 @@ def main():
                                 "canonical_quaternion": args.canonical_quaternion,
                                 "seed": args.seed, "chunk": args.chunk, "history": args.history,
                                 "absolute": args.absolute,   # NEW (absolute)
+                                "loss": args.loss,           # NEW (experiment 3)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"], "best_epoch": cfg["best_epoch"],
                                 "val_every": args.val_every, "best_batch": cfg["best_batch"],
