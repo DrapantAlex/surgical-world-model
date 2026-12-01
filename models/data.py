@@ -611,6 +611,21 @@ def chunk_targets(data, t):
     anchor = data["actions"][t - 1][:, None]       # (B, 1, D): a_n(t-1), the last command
     return ((data["actions"][steps] - anchor) * F).astype(np.float32)
 
+# NEW (absolute): the state-only actor's --absolute target, and the conversions to and from
+# the option-C offsets, so an absolute prediction is measured by the same chunk_metrics as E8.
+def chunk_absolute_targets(data, t):
+    """--absolute: a_n(t+i) for i = 0..k-1, shape (B, k, action_dim), z-scored (no offset, no F)."""
+    steps = t[:, None] + np.arange(len(data["chunk_factor"]))   # (B, k): t, t+1, ..., t+k-1
+    return data["actions"][steps].astype(np.float32)
+
+def absolute_to_offsets(pred_abs, anchor_n, F):
+    """(B, k, D) absolute a_n -> option-C offsets (a_n - a_n(t-1)) * F: chunk_targets' units."""
+    return (np.asarray(pred_abs) - np.asarray(anchor_n)[:, None]) * F
+
+def offsets_to_absolute(off, anchor_n, F):
+    """The inverse: option-C offsets -> absolute a_n = a_n(t-1) + offsets / F."""
+    return np.asarray(anchor_n)[:, None] + np.asarray(off) / F
+
 
 def get_pairs(data, idx):
     """Turn pair positions t (from data["pair_index"]) into the model's inputs/targets.

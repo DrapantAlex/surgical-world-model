@@ -175,6 +175,50 @@ def chunk_metrics(pred, true, anchor_n, stats, names, steps=CHUNK_STEPS):
         m[f"chunk/{key}/mean"] = float(e.mean())
     return m
 
+def chunk_motion(off_raw, anchor_raw, dims, quats):
+    """NEW (absolute): size of the move a(t+i) - a(t-1) of one group, (N, k), in chunk_metrics'
+    units: quaternion -> degrees from the anchor, 3-D -> mm, anything else -> mean |move| raw."""
+    o = off_raw[..., dims]
+    if len(dims) == 4 and dims[0] in quats:
+        a = anchor_raw[..., dims]
+        return quaternion_angle_deg(a + o, np.broadcast_to(a, o.shape)), "deg"
+    if len(dims) == 3:
+        return np.linalg.norm(o, axis=-1) * POSITION_TO_MM, "mm"
+    return np.abs(o).mean(axis=-1), "raw"
+
+def copycat_metrics(off_pred, off_true, anchor_n, stats, names, steps=CHUNK_STEPS):
+    """NEW (absolute): how close a predictor is to stand-still (a copycat of a(t-1)). Inputs as
+    chunk_metrics (option-C offsets, (N, k, D), and a_n(t-1)); per group, the predicted and the
+    true move from a(t-1), measured by chunk_motion. Separate from chunk_metrics, so E8's keys
+    stay exactly as they were."""
+    scale = chunk_scale_per_dim(stats)
+    anchor = unnormalise(anchor_n, stats, "action").astype(np.float64)[:, None, :]
+    quats = quaternion_starts(names)
+    m = {}
+    for dims in stats["action_chunk"]["groups"]:
+        name = group_name(names, dims)
+        move_pred, unit = chunk_motion(np.asarray(off_pred, np.float64) * scale, anchor, dims, quats)
+        move_true, _ = chunk_motion(np.asarray(off_true, np.float64) * scale, anchor, dims, quats)
+        # move_pred, move_true: (N, k) arrays, the size of the predicted / true move at each
+        # pair and chunk step, in `unit` ("mm", "deg" or "raw").
+        # --- copycat: how much the prediction moves vs the truth (ratio of means, per step) ---
+        num = move_pred.mean(axis=0)                       # (k,) mean predicted move per step, over the pairs
+        den = move_true.mean(axis=0)                       # (k,) mean true move per step
+        ratio = np.divide(num, den, out=np.full_like(num, np.nan), where=den > 0)   # 0 = stand-still, 1 = moves like the truth
+        for s in (s for s in steps if s <= len(num)):   # as chunk_metrics: only steps in the chunk
+            m[f"copycat/{name}_motion_ratio/step_{s:02d}"] = float(ratio[s - 1])
+            m[f"copycat/{name}_move_{unit}/step_{s:02d}"] = float(num[s - 1])        # the predicted move itself (mm / deg)
+        m[f"copycat/{name}_motion_ratio/mean"] = float(num.sum() / den.sum()) if den.sum() > 0 else float("nan")
+        m[f"copycat/{name}_move_{unit}/mean"] = float(num.mean())
+    return m
+
+def standstill_ratio(m, standstill):
+    """NEW (absolute): the diary's "x stand-still": chunk/huber of a predictor ÷ chunk/huber of
+    stand-still (chunk_baseline_metrics), per reported step and mean. Both in option-C units on
+    the same pairs, so R0 (offsets) and the --absolute runs are directly comparable."""
+    return {k.replace("chunk/huber/", "ratio_standstill/"): v / standstill[k]
+            for k, v in m.items() if k.startswith("chunk/huber/")}
+
 
 # --- E: reporting ---
 def format_table(columns):

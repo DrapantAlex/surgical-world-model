@@ -124,3 +124,19 @@ def constvel_huber(val, stats):
     true = data.chunk_targets(val, t)
     pred = metrics.chunk_baselines(*data.chunk_anchors(val, t), stats)["constvel"]
     return float(keras.losses.Huber()(true, pred.astype(np.float32)))
+
+def absolute_reference_huber(train, val, stats):
+    """NEW (absolute): the three E8 reference lines (standstill_huber, trainmean_huber,
+    constvel_huber) for an --absolute run, in ITS loss units: the compiled Huber() on the
+    z-scored absolute chunk a_n(t+i). The same predictions as the E8 lines, converted with
+    data.offsets_to_absolute; stand-still is a_n(t-1) itself (offset 0 -> the anchor exactly)."""
+    t = val["pair_index"]
+    anchor, prev = data.chunk_anchors(val, t)
+    F = val["chunk_factor"]
+    true = data.chunk_absolute_targets(val, t)
+    mean_off = data.chunk_targets(train, train["pair_index"]).astype(np.float64).mean(axis=0)
+    offsets = {**metrics.chunk_baselines(anchor, prev, stats),             # standstill, constvel
+               "trainmean": np.broadcast_to(mean_off, (len(t),) + mean_off.shape)}
+    return {who: float(keras.losses.Huber()(
+                true, data.offsets_to_absolute(off, anchor, F).astype(np.float32)))
+            for who, off in offsets.items()}

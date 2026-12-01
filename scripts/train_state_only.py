@@ -15,6 +15,13 @@ the names of scripts/train.py (val_action_output_loss, ..._huber, the reference 
       --dataset-root data/open_h/Surgical/jhu/imerse/star_il/star_il --canonical-quaternion --wandb-mode offline
   python -m scripts.train_state_only ... --chunk 16 --history \
       --keep-ranges configs/keep_ranges/star_il_tool_visible.csv --val-every 1000   # experiment B
+  python -m scripts.train_state_only ... --absolute skip   # R1 (direct: R2), needs --chunk
+
+NEW (absolute): --absolute skip | direct, the chunk as absolute z-scored actions a_n(t+i) with
+a_n(t-1) as an input (models/state_only.py). The loss is in z-units (not comparable to B's);
+the evaluation converts the prediction back to option-C offsets, so val_metrics.json has B's
+keys, + ratio_standstill/... and copycat/... (scripts/analysis/look_absolute_actor.py: the
+same numbers for B's runs too).
 """
 import argparse
 import time
@@ -30,10 +37,11 @@ from models import data, metrics
 from models.callbacks import (AliasLogs, CheckMonitor, ConstantLogs, EpochTimer,
                               TrainingProgress, WandbLogger)
 from models.evaluation import chunk_baseline_metrics, comparison_table
-from models.references import constvel_huber, standstill_huber, trainmean_huber
+from models.references import (absolute_reference_huber, constvel_huber, standstill_huber,
+                               trainmean_huber)
 from models.run_config import (OUTPUTS, check_schedule, episodes_for, git_commit,
                                prepare_stats, save_json)
-from models.state_only import HIDDEN, build_state_only_actor
+from models.state_only import ABSOLUTE, HIDDEN, build_state_only_actor
 from scripts.analysis.check_orientation_error import check_run
 from scripts.train import WANDB_PROJECT
 
@@ -70,10 +78,16 @@ def parse_args():
     p.add_argument("--val-every", type=int, default=None,
                    help="validate (full val split) every N training batches instead of once per "
                         "epoch; --epochs and --patience stay in real epochs")
+    p.add_argument("--absolute", choices=ABSOLUTE, default=None,   # NEW (absolute)
+                   help="the chunk as absolute z-scored actions, a(t-1) as an input: skip = R1 "
+                        "(a(t-1) + zero-initialised change: untrained = stand-still exactly), "
+                        "direct = R2 (linear head); needs --chunk; default: offsets (B)")
     p.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
     args = p.parse_args()
     if args.val_every is not None and args.val_every <= 0:
         p.error("--val-every must be a positive number of batches")
+    if args.absolute and not args.chunk:   # NEW (absolute)
+        p.error("--absolute needs --chunk")
     # keep-ranges file checked here, before the run folder exists (as in scripts/train.py)
     if args.keep_ranges:
         if not Path(args.keep_ranges).is_file():
@@ -90,18 +104,23 @@ def new_mode(args):
 
 
 # --- B: data: the model's inputs and targets for every pair t, as in get_pairs (no image) ---
-def xy(split):
+def xy(split, absolute=None):
     t = split["pair_index"]
     if "chunk_factor" not in split and "history" not in split:
         return split["states"][t], split["actions"][t]          # old E2: unchanged
     x = {"state_input": split["states"][t]}                     # NEW (B): named inputs
+    if absolute:   # NEW (absolute): a_n(t-1), the chunk's anchor
+        x["anchor_input"] = data.chunk_anchors(split, t)[0]
     if "history" in split:
         x["history_input"] = split["history"][t]                # [Δs(t), Δa(t-1)] / scale
-    y = data.chunk_targets(split, t) if "chunk_factor" in split else split["actions"][t]
+    if absolute:   # NEW (absolute): a_n(t+i), z-scored
+        y = data.chunk_absolute_targets(split, t)
+    else:
+        y = data.chunk_targets(split, t) if "chunk_factor" in split else split["actions"][t]
     return x, y
 
-def make_dataset(split, batch_size, shuffle=False, seed=0, repeat=False):
-    x, y = xy(split)
+def make_dataset(split, batch_size, shuffle=False, seed=0, repeat=False, absolute=None):
+    x, y = xy(split, absolute)
     ds = tf.data.Dataset.from_tensor_slices((x, y))
     if shuffle:
         ds = ds.shuffle(len(split["pair_index"]), seed=seed, reshuffle_each_iteration=True)
@@ -121,7 +140,10 @@ def prepare_data(args, out):
                                  chunk=args.chunk, keep_ranges=keep_ranges, history=args.history)
               for s in ("train", "val")}
     reference_logs = {}
-    if args.chunk:   # E8: stand-still, input-free mean train offset, constant velocity
+    if args.absolute:   # NEW (absolute): the same three lines, in the z-units of this loss
+        lines = absolute_reference_huber(splits["train"], splits["val"], stats)
+        reference_logs = {f"val_action_output_loss_{who}": v for who, v in lines.items()}
+    elif args.chunk:   # E8: stand-still, input-free mean train offset, constant velocity
         reference_logs["val_action_output_loss_standstill"] = standstill_huber(splits["val"])
         reference_logs["val_action_output_loss_trainmean"] = trainmean_huber(splits["train"],
                                                                              splits["val"])
@@ -148,7 +170,15 @@ def main():
 
     state_dim, action_dim = data.feature_dims(root)
     model = build_state_only_actor(state_dim, action_dim, args.hidden, action_chunk=args.chunk,
-                                   history_dim=state_dim + action_dim if args.history else 0)
+                                   history_dim=state_dim + action_dim if args.history else 0,
+                                   absolute=args.absolute)   # NEW (absolute)
+    if args.absolute == "skip":   # NEW (absolute): the untrained R1 must BE stand-still, exactly
+        x_val = xy(val, args.absolute)[0]
+        pred0 = model.predict(x_val, batch_size=1024, verbose=0)
+        if not np.array_equal(pred0, np.broadcast_to(x_val["anchor_input"][:, None], pred0.shape)):
+            raise SystemExit("--absolute skip: the untrained prediction is not a_n(t-1) exactly")
+        print(f"--absolute skip: untrained prediction = a_n(t-1) exactly on all "
+              f"{len(pred0)} val pairs (stand-still)")
     monitor = MONITOR if new_mode(args) else MONITOR_E2
     model.compile(optimizer=keras.optimizers.Adam(learning_rate=args.lr),
                   loss=keras.losses.Huber(),   # the actor loss of scripts/train.py
@@ -197,8 +227,8 @@ def main():
     ]
     t0 = time.time()
     history = model.fit(make_dataset(train_split, args.batch_size, shuffle=True, seed=args.seed,
-                                     repeat=bool(args.val_every)),
-                        validation_data=make_dataset(val, args.batch_size),
+                                     repeat=bool(args.val_every), absolute=args.absolute),
+                        validation_data=make_dataset(val, args.batch_size, absolute=args.absolute),
                         epochs=schedule["max_checks"],
                         steps_per_epoch=args.val_every,   # None = one full pass per "epoch"
                         callbacks=callbacks, verbose=2)
@@ -212,15 +242,21 @@ def main():
 
     # --- D: evaluate the BEST weights: normalised metrics + mm / degrees (same code as train.py) ---
     model.load_weights(str(out / "best.weights.h5"))
-    predict = lambda split: model.predict(xy(split)[0], batch_size=1024, verbose=0)
+    predict = lambda split: model.predict(xy(split, args.absolute)[0], batch_size=1024, verbose=0)
     action_names = data.feature_names(root)[1]
     t = val["pair_index"]
     chunk_base = None
     if args.chunk:   # NEW (B): the chunk branch of models/evaluation.evaluate, + its baselines
-        val_metrics = metrics.chunk_metrics(predict(val), data.chunk_targets(val, t),
-                                            data.chunk_anchors(val, t)[0], stats, action_names)
+        pred, anchor_n = predict(val), data.chunk_anchors(val, t)[0]
+        if args.absolute:   # NEW (absolute): back to option-C offsets, then B's metrics
+            pred = data.absolute_to_offsets(pred, anchor_n, val["chunk_factor"])
+        true = data.chunk_targets(val, t)
+        val_metrics = metrics.chunk_metrics(pred, true, anchor_n, stats, action_names)
         chunk_base = chunk_baseline_metrics(val, stats, root)
         save_json(chunk_base, out / "chunk_baselines.json")
+        if args.absolute:   # NEW (absolute): x stand-still and the copycat check
+            val_metrics.update(metrics.standstill_ratio(val_metrics, chunk_base["standstill"]))
+            val_metrics.update(metrics.copycat_metrics(pred, true, anchor_n, stats, action_names))
     else:
         val_metrics = metrics.action_metrics(predict(val), val["actions"][t], stats,
                                              metrics.has_tissue_lift_layout(root), action_names)
@@ -254,6 +290,7 @@ def main():
                                 "encoder": "state_only",
                                 "canonical_quaternion": args.canonical_quaternion,
                                 "seed": args.seed, "chunk": args.chunk, "history": args.history,
+                                "absolute": args.absolute,   # NEW (absolute)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"], "best_epoch": cfg["best_epoch"],
                                 "val_every": args.val_every, "best_batch": cfg["best_batch"],
