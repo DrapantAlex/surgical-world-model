@@ -22,12 +22,14 @@ Current phase: training on STAR-IL (single-arm). Next: ablation studies on visua
 - Ask me when information is missing instead of making silent assumptions.
 - Never launch long training runs. Prepare the exact command and let me run it in tmux.
 - Don't load full datasets to inspect data: use `--max-episodes` or a few samples.
-- After every change, run a smoke run with a new run name. Use the full-option STAR-IL command, so the chunk, skip, mixer, keep-ranges, `--val-every` and canonical-quaternion paths are all exercised:
+- After every change, run a smoke run with a new run name. Use the full-option STAR-IL command, so the chunk, skip, mixer, keep-ranges, `--val-every` and canonical-quaternion paths are all exercised. The `&&` deletes the run's folders only if training exits with code 0; a failed run keeps them for debugging:
   ```bash
-  python -m scripts.train --run-name smoke-<short-description> \
+  RUN=smoke-<short-description>
+  python -m scripts.train --run-name $RUN \
       --dataset-root data/open_h/Surgical/jhu/imerse/star_il/star_il --max-episodes 2 --epochs 2 \
       --wandb-mode offline --canonical-quaternion --chunk 16 --state-skip --wm-mixer-blocks 1 \
-      --keep-ranges configs/keep_ranges/star_il_tool_visible.csv --val-every 50
+      --keep-ranges configs/keep_ranges/star_il_tool_visible.csv --val-every 50 \
+    && rm -rf outputs/$RUN logs/$RUN
   ```
 - If a code change must not change any number (a refactor, a move, a fix elsewhere), also run `python -m scripts.analysis.check_eval_unchanged compare pre-refactor`: it re-evaluates the E7, E8 and 1c runs on CPU and compares every key exactly against the saved pre-refactor values (exit 1 if anything differs). After a change that is meant to move numbers, save a new baseline with `save <label>` and compare later changes against that one.
 - Never touch the test split and never modify `reference/simple_world_model.py`.
