@@ -1549,5 +1549,45 @@ Per step in mm (position) [M]:
 **Decisions (evening):** experiment 3 = R1-C + L1 (`--loss l1`); experiment 4 = the rotation (4a per-dimension chunk scale, 4b 6D rotation), plan first.
 
 - [ ] Seeds 1–2 for R1-C and R1.
-- [ ] Experiment 3: R1-C + L1, seed 0.
+- [x] Experiment 3: R1-C + L1, seed 0: see the addendum below.
 - [ ] Experiment 4: plan (4a, 4b).
+
+### Addendum: experiment 3, R1-C + L1 (`...-abs-skipoff-l1-seed0`)
+
+**R1-C + L1** = R1-C with L1 instead of Huber (`--loss l1`, default `huber`): mean |(â(t+i) − a(t−1)) · F − offset_C|, the same target, head and units as R1-C. The reference lines are recomputed in L1 units (`loss=` in `models/references.py`). Checks: untrained = stand-still exactly; its untrained compiled loss = the L1 stand-still line exactly (0.7374309 on the smoke split); B smoke and R1-C smoke byte-identical; check_eval_unchanged UNCHANGED. Run: 185 checks, best check 139 (30.3 epochs), 7.0 min. [M]
+
+**In five lines**
+
+- **L1 is the best actor so far, by a small margin:** mm 1.453 vs R1-C 1.478 and R0 1.476–1.489 (−1.6 %), degrees 0.384 vs 0.387 (−0.8 %), and on Huber × stand-still too, R1-C's own training loss (0.4989 vs 0.5006; R0's seeds 0.5007–0.5015). [M, one seed]
+- **The gain is largest at step 1:** 0.086 mm vs 0.096 (R1-C) and 0.093 (R0), −11 %; it shrinks with the step (step 16: 2.872 vs 2.907 mm, −1.2 %). [M]
+- **It is more than val-set noise in position, borderline in rotation** (paired bootstrap over the 51 val episodes, table below). The gain in mm (0.024) is 1.8× the spread of R0's three seeds (0.013): likely real, not yet shown across seeds. [M]
+- **L1 moves less but errs less:** copycat position 0.84 vs 0.86 (R1-C), rotation 0.66 vs 0.70. Consistent with L1 predicting the median move and Huber, mostly quadratic, the mean, which the rare large moves pull outward (11.4 % of the option-C errors are in Huber's linear part). [M for the ratios; H for the mechanism]
+- **L1 memorises less:** best check later (30.3 epochs vs 19.6 and 22.3) and a smaller train/val gap (0.032 at the best check, 0.037 at the end; R1-C 0.036 / 0.057). Its val loss was still falling slowly at the end. [M, each gap in its own loss units]
+
+| (all on the same 17,692 val pairs) | × stand-still (Huber) | step 1 | step 16 | L1, option-C | mm mean | mm step 1 | deg mean | best check |
+|---|---|---|---|---|---|---|---|---|
+| R0 offsets (seeds 0 / 1 / 2) | 0.5015 / 0.5012 / 0.5007 | 0.120 | 0.623 | 0.611 | 1.477 / 1.489 / 1.476 | 0.093 | 0.387 / 0.387 / 0.386 | 22.3 epochs |
+| R1-C (Huber) | 0.5006 | 0.117 | 0.621 | 0.614 | 1.478 | 0.096 | 0.387 | 19.6 epochs |
+| **R1-C + L1** | **0.4989** | **0.115** | **0.619** | **0.601** | **1.453** | **0.086** | **0.384** | 30.3 epochs |
+| stand-still | 1 | 1 | 1 | 1.053 | 2.764 | 0.390 | 0.557 | – |
+
+- **L1, option-C** = mean |predicted − true offset| in option-C units (1 ≈ one typical move at that step), over all pairs, steps and dims. Stand-still's value (1.053) is the mean size of the true move. L1 ÷ stand-still: R0 0.580, R1-C 0.583, L1 0.571 (the "val ÷ ss" of the L1 run's curves). [M]
+- The two ÷ stand-still ratios (Huber 0.50, L1 0.57) measure the same predictions with different rulers: Huber shrinks small errors (½e²), so stand-still, whose errors are mostly large, looks worse under Huber. Compare runs within a column, never across. mm and degrees favour neither loss.
+- `look_absolute_actor` on GPU, `--out outputs/analysis/absolute_actor_l1`: all three runs reproduce their `val_metrics.json` exactly. [M]
+
+**Paired bootstrap over the 51 val episodes** (per-episode mean error, 10,000 resamples of episodes, the same resample for both runs; covers val sampling, not training seeds) [M]:
+
+| difference | mm | 95 % CI | episodes better | deg | 95 % CI |
+|---|---|---|---|---|---|
+| **L1 − R1-C** | **−0.024 (−1.6 %)** | [−0.036, −0.013] | 71 % | −0.003 (−0.8 %) | [−0.006, −0.0001] |
+| L1 − R0 | −0.024 (−1.6 %) | [−0.035, −0.012] | 69 % | −0.003 (−0.7 %) | [−0.006, +0.0003] |
+| R1-C − R0 (control) | +0.001 (+0.1 %) | [−0.012, +0.015] | 51 % | +0.000 | [−0.004, +0.004] |
+
+- The control row behaves as expected: two runs that should be equal give a CI around 0 and 51 % of episodes.
+
+**What it adds to the loss story:** z-unit Huber (= MSE, R1) < option-C Huber (R0, R1-C) < option-C L1. On these heavy-tailed targets, **the less the loss behaves like MSE, the better**; L1 is Huber with δ → 0. [M for the order; H for the reading]
+
+**Limits:** one seed (the bootstrap does not cover seed noise); L1's best check is chosen by its L1 val loss, while the comparison also uses Huber, mm and degrees (conservative for L1); the smaller gap may also come from the later best check, not only from the loss.
+
+- [ ] Seeds 1–2 for R1-C + L1 (then `scripts/compare_runs.py` over R0, R1-C, R1-C + L1).
+- [ ] Decide whether the actor of the full model (with the WM) moves to L1.
