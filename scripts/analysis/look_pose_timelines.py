@@ -1,4 +1,5 @@
-"""Phase A1, steps 0-1: timelines of the action's position and orientation along val episodes.
+"""Phase A1: timelines of the action's position and orientation along val episodes (GT, and
+with --runs the predictions of trained state-only chunk runs).
 
 One figure per episode (outputs/analysis/pose_timelines/<split>_ep<NNN>.png), panels on a
 shared frame axis:
@@ -16,7 +17,21 @@ largest angle from the episode's first kept frame).
 Reads the action tables of a few episodes only (no frames, no TF). The canonical sign and
 the keep ranges are those of an existing run.
 
+NEW (A1, after the run): --runs <run> [<run> ...] (state-only --chunk runs, quaternion or --rot6d)
+adds a second figure per episode (<split>_ep<NNN>_pred.png). Each run is rebuilt from its own
+config and stats and predicts that episode's pairs; a prediction made at t for step s is drawn
+at its target frame t + s - 1:
+  1. position at step 16, GT vs each run (mm, relative to the first drawn GT frame);
+  2. orientation at step 16: angle from the first drawn GT orientation, GT vs each run (deg);
+  3. position error per pair at steps 1 and 16 (mm, log scale), each run;
+  4. rotation error per pair at steps 1 and 16 (deg, log scale), each run (quaternion runs:
+     quaternion -> R; --rot6d runs: Gram-Schmidt, as in the evaluation);
+  5. the c1z check: GT |Δc1z| per frame next to the GT rotation per frame.
+Prints the per-episode mean errors and, over all episodes, how often c1z is the 6D component
+that moves most on the largest per-frame rotations (the top 5 %).
+
   python -m scripts.analysis.look_pose_timelines [--run <run>] [--split val] [--episodes 2]
+      [--runs <run> <run> --labels bar A1]
 """
 import argparse
 import json
@@ -28,7 +43,7 @@ import numpy as np
 
 from models import data, rotation
 from models.metrics import POSITION_TO_MM, quaternion_angle_deg
-from models.run_config import OUTPUTS, dataset_root, run_keep_ranges, run_quat_ref
+from models.run_config import OUTPUTS, dataset_root, run_keep_ranges, run_quat_ref, run_rot6d
 
 OUT = OUTPUTS / "analysis" / "pose_timelines"
 RUN = "star-il-stateonly-canonq-chunk16-trim-hist-val1000-abs-skipoff-l1-seed0"   # the bar
@@ -105,12 +120,147 @@ def plot_episode(ep, split, pos, q, q_raw, window, prefix, path):
           f"file sign flipped on {100 * flipped:.0f} % of kept rows")
 
 
+# --- C: NEW (A1) predictions of trained runs on one episode ---
+PRED_STEPS = (1, 16)
+SPIKE_TOP = 0.05     # the c1z check: the largest 5 % of per-frame rotations
+
+def run_predictions(run, ep, split):
+    """One state-only chunk run on one episode's pairs. Returns {t (P,), pos_pred / pos_true
+    (P, k, 3) mm, R_pred / R_true (P, k, 3, 3)}; t = frame index in the episode."""
+    from models.state_only import build_from_config     # TF only when --runs is given
+    from scripts.train_state_only import xy
+    out = OUTPUTS / run
+    cfg = json.loads((out / "config.json").read_text())
+    if cfg.get("model_type") != "state_only" or not cfg.get("chunk"):
+        raise SystemExit(f"{run}: not a state-only chunk run")
+    stats, root, rot6d = data.load_norm_stats(out / "norm_stats.json"), dataset_root(cfg), run_rot6d(cfg)
+    sp = data.load_split(split, root=root, stats=stats, quat_ref=run_quat_ref(cfg, out),
+                         with_frames=False, episodes=[ep], chunk=cfg["chunk"],
+                         keep_ranges=run_keep_ranges(cfg, out), history=cfg.get("history", False),
+                         rot6d=rot6d)
+    model = build_from_config(cfg, *data.feature_dims(root, rot6d), chunk_factor=sp["chunk_factor"])
+    model.load_weights(str(out / "best.weights.h5"))
+    t = sp["pair_index"]
+    pred = model.predict(xy(sp, cfg.get("absolute"))[0], batch_size=1024, verbose=0)
+    anchor_n = data.chunk_anchors(sp, t)[0]
+    if cfg.get("absolute"):
+        pred = data.absolute_to_offsets(pred, anchor_n, sp["chunk_factor"])
+    scale = data.chunk_scale_per_dim(stats)
+    anchor = data.unnormalise(anchor_n, stats, "action").astype(np.float64)[:, None, :]
+    raw_pred = anchor + pred * scale                    # absolute a(t+i), raw units
+    raw_true = anchor + data.chunk_targets(sp, t) * scale
+    names = data.feature_names(root, rot6d)[1]
+    if rot6d:
+        d = data.rot6d_starts(names)[0]
+        to_R = lambda x: rotation.gram_schmidt_6d(x[..., d:d + 6])
+        prefix = names[d].rsplit(".", 2)[0]
+    else:
+        d = data.quaternion_starts(names)[0]
+        to_R = lambda x: rotation.quat_to_matrix(x[..., d:d + 4])
+        prefix = names[d].rsplit(".", 2)[0]
+    pos = [names.index(f"{prefix}.{c}") for c in "xyz"]
+    return {"t": t, "pos_pred": raw_pred[..., pos] * POSITION_TO_MM,
+            "pos_true": raw_true[..., pos] * POSITION_TO_MM,
+            "R_pred": to_R(raw_pred), "R_true": to_R(raw_true)}
+
+def plot_predictions(ep, split, preds, r6_gt, step_deg, window, path):
+    """The prediction figure of one episode; preds = {label: run_predictions(...)}."""
+    labels = list(preds)
+    first = preds[labels[0]]
+    for lab in labels[1:]:
+        if not np.array_equal(preds[lab]["t"], first["t"]):
+            raise SystemExit(f"episode {ep}: the runs have different pairs")
+    t, k = first["t"], first["pos_true"].shape[1]
+    styles = ["--", ":", "-."]
+    fig, ax = plt.subplots(5, 1, figsize=(13, 16), sharex=True)
+    # 1-2: step 16 trajectories (GT from the first run's targets; identical in every run)
+    s16 = k - 1
+    x16 = t + s16
+    ref_p, ref_R = first["pos_true"][0, s16], first["R_true"][0, s16]
+    for i, c in enumerate("xyz"):
+        ax[0].plot(x16, first["pos_true"][:, s16, i] - ref_p[i], color=f"C{i}", lw=1.5, label=f"GT {c}")
+        for j, lab in enumerate(labels):
+            ax[0].plot(x16, preds[lab]["pos_pred"][:, s16, i] - ref_p[i], styles[j], color=f"C{i}",
+                       lw=1, label=f"{lab} {c}")
+    ax[0].set_ylabel(f"position, step {k} (mm from first)")
+    ax[0].legend(loc="upper right", ncol=3, fontsize=7)
+    gt_ang = rotation.rotation_angle_deg(np.broadcast_to(ref_R, first["R_true"][:, s16].shape),
+                                         first["R_true"][:, s16])
+    ax[1].plot(x16, gt_ang, color="k", lw=1.5, label="GT")
+    for j, lab in enumerate(labels):
+        ang = rotation.rotation_angle_deg(np.broadcast_to(ref_R, preds[lab]["R_pred"][:, s16].shape),
+                                          preds[lab]["R_pred"][:, s16])
+        ax[1].plot(x16, ang, styles[j], color=f"C{3 + j}", lw=1, label=lab)
+    ax[1].set_ylabel(f"orientation, step {k} (deg from first)")
+    ax[1].legend(loc="upper right", fontsize=8)
+    # 3-4: errors per pair at steps 1 and 16
+    print(f"ep {ep:4d} ({len(t)} pairs):", end="")
+    for j, lab in enumerate(labels):
+        r = preds[lab]
+        for s, lw in zip(PRED_STEPS, (0.7, 1.2)):
+            i = s - 1
+            e_mm = np.linalg.norm(r["pos_pred"][:, i] - r["pos_true"][:, i], axis=-1)
+            e_deg = rotation.rotation_angle_deg(r["R_pred"][:, i], r["R_true"][:, i])
+            ax[2].plot(t + i, e_mm, styles[j], color=f"C{j}" if s == 1 else f"C{j + 2}", lw=lw,
+                       label=f"{lab} step {s}")
+            ax[3].plot(t + i, e_deg, styles[j], color=f"C{j}" if s == 1 else f"C{j + 2}", lw=lw,
+                       label=f"{lab} step {s}")
+            print(f"  {lab} s{s}: {e_mm.mean():.4f} mm {e_deg.mean():.4f} deg", end="")
+    print()
+    for a, unit in ((ax[2], "mm"), (ax[3], "deg")):
+        a.set_yscale("log")
+        a.set_ylabel(f"error per pair ({unit})")
+        a.legend(loc="upper right", ncol=2, fontsize=7)
+    # 5: the c1z check
+    d_c1z = np.r_[np.nan, np.abs(np.diff(r6_gt[:, 2]))]
+    ax[4].plot(np.arange(len(r6_gt)), d_c1z, color="C2", lw=0.8)
+    ax[4].set_ylabel("GT |Δc1z| per frame", color="C2")
+    twin = ax[4].twinx()
+    twin.plot(np.arange(len(step_deg)), step_deg, color="C3", lw=0.8, alpha=0.7)
+    twin.set_ylabel("GT rotation per frame (deg)", color="C3")
+    ax[4].set_xlabel("frame (the target frame of each prediction)")
+    lo, hi = window
+    for a in ax:
+        a.axvspan(-0.5, lo - 0.5, color="grey", alpha=0.15, lw=0)
+        a.axvspan(hi + 0.5, len(r6_gt) - 0.5, color="grey", alpha=0.15, lw=0)
+    fig.suptitle(f"{split} episode {ep}: GT vs predicted ({', '.join(labels)})")
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+def c1z_spikes(r6_list, step_list, windows):
+    """Over the kept frames of every episode: on the largest SPIKE_TOP per-frame rotations,
+    how often is c1z the 6D component with the largest |change|? And the correlation of
+    |Δc1z| with the rotation per frame."""
+    d6, rot = [], []
+    for r6, sd, (lo, hi) in zip(r6_list, step_list, windows):
+        d6.append(np.abs(np.diff(r6[lo:hi + 1], axis=0)))
+        rot.append(sd[lo + 1:hi + 1])
+    d6, rot = np.concatenate(d6), np.concatenate(rot)
+    top = rot >= np.quantile(rot, 1 - SPIKE_TOP)
+    winner = np.argmax(d6[top], axis=1)
+    share = np.bincount(winner, minlength=6) / top.sum()
+    corr = np.corrcoef(d6[:, 2], rot)[0, 1]
+    names = ["c1x", "c1y", "c1z", "c2x", "c2y", "c2z"]
+    print(f"\nc1z check ({top.sum()} of {len(rot)} kept frames = the top {100 * SPIKE_TOP:.0f} % "
+          f"per-frame rotations, >= {np.quantile(rot, 1 - SPIKE_TOP):.3f} deg):")
+    print("  largest-moving 6D component on those frames: "
+          + ", ".join(f"{n} {100 * v:.0f} %" for n, v in zip(names, share)))
+    print(f"  correlation |Δc1z| vs rotation per frame (all kept frames): {corr:.2f}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--run", default=RUN, help="run whose quaternion reference and keep ranges are used")
     p.add_argument("--split", default="val", choices=["train", "val"])   # never the test split
     p.add_argument("--episodes", type=int, default=2, help="first N episodes of the split")
+    p.add_argument("--runs", nargs="+", default=None,   # NEW (A1)
+                   help="trained state-only chunk runs: their predictions, one figure per episode")
+    p.add_argument("--labels", nargs="+", default=None, help="short names for --runs (legend)")
     args = p.parse_args()
+    labels = args.labels or args.runs
+    if args.runs and len(labels) != len(args.runs):
+        p.error("--labels needs one name per --runs entry")
 
     out = OUTPUTS / args.run
     cfg = json.loads((out / "config.json").read_text())
@@ -126,11 +276,21 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     episodes, _ = data.drop_missing_videos(args.split, data.get_split_episodes(args.split, root),
                                            root=root, verbose=False)   # the episodes training uses
+    r6_list, step_list, windows = [], [], []
     for ep in episodes[:args.episodes]:
         pos, q, q_raw = episode_pose(ep, root, quat_ref, names, q0)
         window = data.kept_window(ep, len(pos), keep)
         plot_episode(ep, args.split, pos, q, q_raw, window, prefix,
                      OUT / f"{args.split}_ep{ep:03d}.png")
+        r6 = rotation.quat_to_6d(q)
+        step_deg = np.r_[np.nan, quaternion_angle_deg(q[1:], q[:-1])]
+        r6_list.append(r6), step_list.append(step_deg), windows.append(window)
+        if args.runs:   # NEW (A1)
+            preds = {lab: run_predictions(run, ep, args.split) for lab, run in zip(labels, args.runs)}
+            plot_predictions(ep, args.split, preds, r6, step_deg, window,
+                             OUT / f"{args.split}_ep{ep:03d}_pred.png")
+    if args.runs:
+        c1z_spikes(r6_list, step_list, windows)
     print(f"figures -> {OUT}")
 
 

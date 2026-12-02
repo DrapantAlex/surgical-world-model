@@ -31,6 +31,9 @@ stand-still, mm, degrees), so runs with either loss are measured the same way.
 NEW (Phase A1): --rot6d (needs --chunk) gives the action's orientation as 6D instead of the
 quaternion (models/data.py D2): anchor, history Δa, target and every statistic. Saved in
 config.json as "rot6d" (run_config.run_rot6d reads it for older runs as off).
+NEW (Phase A3): --bound c (needs --absolute skip-offset) bounds the predicted change in option-C
+units, c * tanh(z / c), before the skip (models/state_only.Bound). Prints the share of train
+targets above c; val_metrics.json gets bound/max_abs_change and bound/share_above_0.9c.
 """
 import argparse
 import time
@@ -99,6 +102,9 @@ def parse_args():
     p.add_argument("--rot6d", action="store_true",   # NEW (Phase A1)
                    help="action orientation as 6D (first two columns of R) instead of the "
                         "quaternion, for the anchor, history, target and statistics; needs --chunk")
+    p.add_argument("--bound", type=float, default=None,   # NEW (Phase A3)
+                   help="bound the predicted change in option-C units: c * tanh(z / c) before the "
+                        "skip; needs --absolute skip-offset; default: unbounded (R1-C)")
     p.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
     args = p.parse_args()
     if args.val_every is not None and args.val_every <= 0:
@@ -107,6 +113,8 @@ def parse_args():
         p.error("--absolute needs --chunk")
     if args.rot6d and not args.chunk:   # NEW (A1): the old E2 path measures quaternions itself
         p.error("--rot6d needs --chunk (A1 is defined on the chunk actor)")
+    if args.bound is not None and (args.absolute != "skip-offset" or args.bound <= 0):   # NEW (A3)
+        p.error("--bound needs --absolute skip-offset (option-C units) and a value > 0")
     # keep-ranges file checked here, before the run folder exists (as in scripts/train.py)
     if args.keep_ranges:
         if not Path(args.keep_ranges).is_file():
@@ -194,7 +202,12 @@ def main():
     F = train_split.get("chunk_factor")   # E8 / NEW (absolute, R1-C): None without --chunk
     model = build_state_only_actor(state_dim, action_dim, args.hidden, action_chunk=args.chunk,
                                    history_dim=state_dim + action_dim if args.history else 0,
-                                   absolute=args.absolute, chunk_factor=F)   # NEW (absolute)
+                                   absolute=args.absolute, chunk_factor=F,   # NEW (absolute)
+                                   bound=args.bound)                         # NEW (A3)
+    if args.bound is not None:   # NEW (A3): how much of the train target lies beyond the bound
+        y_abs = np.abs(data.chunk_targets(train_split, train_split["pair_index"]))
+        print(f"--bound {args.bound:g}: {100 * np.mean(y_abs > args.bound):.3f} % of the train "
+              f"targets (option-C units) are beyond it (max {y_abs.max():.1f})")
     if args.absolute in ("skip", "skip-offset"):   # NEW (absolute): untrained R1 / R1-C = stand-still
         x_val = xy(val, args.absolute)[0]
         pred0 = model.predict(x_val, batch_size=1024, verbose=0)
@@ -277,6 +290,12 @@ def main():
         pred, anchor_n = predict(val), data.chunk_anchors(val, t)[0]
         if args.absolute:   # NEW (absolute): back to option-C offsets, then B's metrics
             pred = data.absolute_to_offsets(pred, anchor_n, val["chunk_factor"])
+        if args.bound is not None:   # NEW (A3): pred = the bounded change itself (option C)
+            max_change = float(np.abs(pred).max())
+            if max_change > args.bound * (1 + 1e-4):   # float32 round trip through ÷F, +a, -a, xF
+                raise SystemExit(f"--bound {args.bound:g}: a predicted change is {max_change:.4f}")
+            bound_metrics = {"bound/max_abs_change": max_change,
+                             "bound/share_above_0.9c": float(np.mean(np.abs(pred) > 0.9 * args.bound))}
         true = data.chunk_targets(val, t)
         val_metrics = metrics.chunk_metrics(pred, true, anchor_n, stats, action_names)
         chunk_base = chunk_baseline_metrics(val, stats, root, args.rot6d)   # NEW (A1)
@@ -287,6 +306,8 @@ def main():
             # ratio above is in option-C 6D units then, not comparable with quaternion runs)
             val_metrics.update(metrics.standstill_ratio_physical(val_metrics, chunk_base["standstill"]))
             val_metrics.update(metrics.copycat_metrics(pred, true, anchor_n, stats, action_names))
+        if args.bound is not None:   # NEW (A3)
+            val_metrics.update(bound_metrics)
     else:
         val_metrics = metrics.action_metrics(predict(val), val["actions"][t], stats,
                                              metrics.has_tissue_lift_layout(root), action_names)
@@ -323,6 +344,7 @@ def main():
                                 "absolute": args.absolute,   # NEW (absolute)
                                 "loss": args.loss,           # NEW (experiment 3)
                                 "rot6d": args.rot6d,         # NEW (A1)
+                                "bound": args.bound,         # NEW (A3)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"], "best_epoch": cfg["best_epoch"],
                                 "val_every": args.val_every, "best_batch": cfg["best_batch"],

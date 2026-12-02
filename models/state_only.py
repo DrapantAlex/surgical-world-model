@@ -28,6 +28,19 @@ class FixedScale(layers.Layer):
         return x / self.factor
 
 
+class Bound(layers.Layer):
+    """NEW (A3): c * tanh(x / c), a FIXED bound (no weights) on the predicted change in option-C
+    units: |output| <= c (= c only where tanh rounds to 1 in float32), and output ~ x for |x| << c (the unbounded head is the c -> inf limit,
+    so typical motions pass unchanged and the head's step size is not scaled). 0 -> 0, so the
+    zero-initialised head stays stand-still exactly."""
+    def __init__(self, c, **kwargs):
+        super().__init__(**kwargs)
+        self.c = float(c)
+
+    def call(self, x):
+        return self.c * keras.ops.tanh(x / self.c)
+
+
 def offset_loss(factor, base=keras.losses.huber):
     """NEW (absolute, R1-C): R0's loss on an absolute prediction. y_true = a_n(t+i), y_pred =
     â_n(t+i), both z-units; base on (â - a) * F = base on (Δ̂_C - offset_C): a(t-1) cancels.
@@ -43,7 +56,7 @@ def offset_loss(factor, base=keras.losses.huber):
 
 
 def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=None,
-                           history_dim=0, absolute=None, chunk_factor=None):
+                           history_dim=0, absolute=None, chunk_factor=None, bound=None):
     # NEW (B): action_chunk = k -> k offsets from a(t-1), shape (k, action_dim), as swm.py (E8);
     #   history_dim = len(h(t)) = state_dim + action_dim -> one more Input, appended LAST to
     #   the actor's concat (the order of swm.py). 0 / None: the old E2 graph, unchanged.
@@ -57,6 +70,8 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
     #                  (required) before the skip: a_n(t+i) = a_n(t-1) + Δ̂_C / F. Trained on
     #                  R0's loss, Huber((â - a) * F) = Huber(Δ̂_C - offset_C): same units as R0.
     #   None: the graphs above, unchanged.
+    # NEW (A3) bound = c (needs "skip-offset"): the change in option-C units goes through
+    #   Bound(c) = c * tanh(z / c) BEFORE FixedScale and the skip. None: R1-C's head, unchanged.
     if history_dim < 0:
         raise ValueError(f"history_dim must be >= 0, got {history_dim}")
     if absolute is not None and (absolute not in ABSOLUTE or action_chunk is None):
@@ -64,6 +79,9 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
                          f"got {absolute!r} with action_chunk={action_chunk}")
     if absolute == "skip-offset" and chunk_factor is None:
         raise ValueError("absolute='skip-offset' needs chunk_factor (data.chunk_factor(stats))")
+    if bound is not None and (absolute != "skip-offset" or not bound > 0):   # NEW (A3)
+        raise ValueError(f"bound needs absolute='skip-offset' (option-C units) and c > 0, "
+                         f"got bound={bound!r}, absolute={absolute!r}")
     state_input = keras.Input(shape=(state_dim,), name="state_input")
     anchor = ([keras.Input(shape=(action_dim,), name="anchor_input")]      # NEW (absolute)
               if absolute else [])
@@ -81,6 +99,8 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
         a_x = layers.Dense(action_chunk * action_dim, kernel_initializer="zeros",
                            bias_initializer="zeros", name="action_chunk")(a_x)
         delta = layers.Reshape((action_chunk, action_dim), name="action_change")(a_x)
+        if bound is not None:   # NEW (A3): |change| < c, in option-C units
+            delta = Bound(bound, name="change_bound")(delta)
         if absolute == "skip-offset":   # R1-C: option-C units -> z-units
             delta = FixedScale(chunk_factor, name="offset_to_z")(delta)
         repeated = layers.RepeatVector(action_chunk, name="anchor_repeat")(anchor[0])
@@ -102,4 +122,5 @@ def build_from_config(cfg, state_dim, action_dim, chunk_factor=None):
     return build_state_only_actor(
         state_dim, action_dim, cfg.get("hidden", HIDDEN), action_chunk=cfg.get("chunk"),
         history_dim=state_dim + action_dim if cfg.get("history", False) else 0,
-        absolute=cfg.get("absolute"), chunk_factor=chunk_factor)
+        absolute=cfg.get("absolute"), chunk_factor=chunk_factor,
+        bound=cfg.get("bound"))   # NEW (A3): runs saved before the option: None (unbounded)

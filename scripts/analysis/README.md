@@ -14,6 +14,7 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 
 | Script | What it does | Supports |
 |---|---|---|
+| `check_bound.py` | Phase A3: the bounded head (`--bound c`): untrained = stand-still, linear region = the unbounded head within z³/(3c²), \|Δ\| ≤ c for any weights (exit 1 on failure) | 12-02 (Phase A3) |
 | `check_camera_duplicates.py` | Are the left and right endoscope videos identical, per episode? | diary 10-12, 10-15 (left camera only) |
 | `check_eval_unchanged.py` | Did a change move any number? `save <label>` re-evaluates runs (`--eval-only`, CPU) before it, `compare <label>` after it, every key exactly (default: E7, E8, 1c) | diary 11-19 (refactor) |
 | `check_model.py` | One batch of one episode through the model: shape check, no training | — (sanity tool) |
@@ -37,7 +38,7 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 | `look_endo360.py` | endo360 checks 1–3: glitches, sample-and-hold, share of the error | diary 11-17 |
 | `look_frame_difference.py` | From which gap k does frame t − k clearly differ from frame t? | — (output in `outputs/analysis/frame_difference/`) |
 | `look_history_ablation.py` | History inputs: best weights of the `--history` runs evaluated with Δs, Δa or both zeroed (GPU; "full" vs `val_metrics.json` within 1e-4 relative) → `outputs/analysis/history_ablation/` | 11-20 (history experiment: which half of h(t) the actor uses) |
-| `look_pose_timelines.py` | Phase A1 steps 0–1: action position (mm), quaternion (canonical vs file sign, + the round trip via 6D), the 6D components and per-frame motion (mm, deg) along a few episodes, frames outside the keep range shaded; one summary line per episode → `outputs/analysis/pose_timelines/` | 12-02 (Phase A1) |
+| `look_pose_timelines.py` | Phase A1 (`--runs`: + GT vs predicted position / orientation at step 16, errors per pair at steps 1 and 16, and the c1z-vs-spikes check, for trained state-only chunk runs); steps 0–1: action position (mm), quaternion (canonical vs file sign, + the round trip via 6D), the 6D components and per-frame motion (mm, deg) along a few episodes, frames outside the keep range shaded; one summary line per episode → `outputs/analysis/pose_timelines/` | 12-02 (Phase A1) |
 | `look_rot6d_offsets.py` | Phase A1, before training: the 6D rotation offsets per component under the shared option-C group scale (`compute_chunk_scale(rot6d=True)`, train split, tables only) at steps 1, 8, 16; levels of each component, near-constant vs informative, and each component split by its own anchor level (\|a(t−1)\| > 0.9); position for reference → `outputs/analysis/rot6d_offsets/` | 12-02 (Phase A1) |
 | `look_standstill_baseline.py` | Stand-still error of a(t) vs a(t+h), h = 1..60 | diary 10-23; `experiment-comparison.md` |
 | `look_state_delta.py` | E7: size of the one-frame state change per dimension | diary 10-28 |
