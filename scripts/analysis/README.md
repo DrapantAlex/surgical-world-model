@@ -21,6 +21,7 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 | `check_quaternion_sign.py` | Is the action quaternion sign consistent across episodes? | decision 10-20 → `--canonical-quaternion` |
 | `check_repeat_batches.py` | `--val-every`: does `.repeat()` give the same batches as plain passes? | diary 11-16 |
 | `check_val_every_weights.py` | `--val-every`: weights bitwise identical to a normal run after epoch 1? | diary 11-16 |
+| `check_rot6d_metrics.py` | Phase A1 step 3: the 6D degree metrics. The same val pairs with quaternions and `--rot6d`: stand-still identical (mm) and within 1e-4° (deg), a perfect predictor 0, a known 1° rotation measured as 1°, `standstill_ratio_physical` of stand-still = 1 (exit 1 on failure); `--pred-run`: angle between GS and SVD projections of a trained `--rot6d` run's predictions | 12-02 (Phase A1) |
 | `check_rotation.py` | Phase A1 step 1: `models/rotation.py` on real and random rotations: round trip q → 6D → Gram–Schmidt → q, the new angle vs `quaternion_angle_deg`, 6D(q) = 6D(−q), GS always a rotation (exit 1 on failure) | 12-02 (Phase A1) |
 | `check_wm_off_gradient.py` | E6: with both WM weights at 0, no gradient reaches the encoder from the WM heads | decision 10-20 (E6) |
 

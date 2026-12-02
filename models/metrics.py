@@ -11,7 +11,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from models.data import chunk_scale_per_dim, quaternion_starts, unnormalise
+from models import rotation   # NEW (A1): 6D -> degrees (Gram-Schmidt, evaluation only)
+from models.data import chunk_scale_per_dim, quaternion_starts, rot6d_starts, unnormalise
 
 # --- A: units and layout of the 16-D state / action vectors (tissue lift ONLY) ---
 POSITION_TO_MM = 1000.0          # ASSUMPTION: positions in the dataset are in metres
@@ -150,20 +151,25 @@ def chunk_metrics(pred, true, anchor_n, stats, names, steps=CHUNK_STEPS):
     """One predictor, (N, k, D) in target units. Huber/MSE in target units (the training
     loss) and per-group errors after reconstruction: offsets x scale + a(t-1), raw units.
     Quaternion groups -> degrees (renormalised by quaternion_angle_deg), other 3-D groups
-    -> mm (POSITION_TO_MM assumption), anything else -> mean |error| in raw units."""
+    -> mm (POSITION_TO_MM assumption), anything else -> mean |error| in raw units.
+    NEW (A1): 6D groups -> degrees too, under the quaternion's key ("kuka_pose.ori_deg"), so
+    --rot6d runs and quaternion runs share the key: rotation_6d_angle_deg."""
     pred, true = np.asarray(pred, np.float64), np.asarray(true, np.float64)
     m = {"action_mse": mse(pred, true), "action_huber": huber(pred, true)}
     errors = {"huber": huber_per_element(pred, true).mean(axis=-1)}   # (N, k)
     scale = chunk_scale_per_dim(stats)
     off_pred, off_true = pred * scale, true * scale
     anchor = unnormalise(anchor_n, stats, "action").astype(np.float64)[:, None, :]
-    quats = quaternion_starts(names)
+    quats, r6 = quaternion_starts(names), rot6d_starts(names)
     for dims in stats["action_chunk"]["groups"]:
         name = group_name(names, dims)
         p, t = off_pred[..., dims], off_true[..., dims]
         if len(dims) == 4 and dims[0] in quats:
             a = anchor[..., dims]
             errors[f"{name}_deg"] = quaternion_angle_deg(a + p, a + t)
+        elif len(dims) == 6 and dims[0] in r6:   # NEW (A1)
+            a = anchor[..., dims]
+            errors[f"{name}_deg"] = rotation_6d_angle_deg(a + p, a + t)
         elif len(dims) == 3:
             errors[f"{name}_mm"] = np.linalg.norm(p - t, axis=-1) * POSITION_TO_MM
         else:
@@ -175,13 +181,25 @@ def chunk_metrics(pred, true, anchor_n, stats, names, steps=CHUNK_STEPS):
         m[f"chunk/{key}/mean"] = float(e.mean())
     return m
 
-def chunk_motion(off_raw, anchor_raw, dims, quats):
+def rotation_6d_angle_deg(r6_pred, r6_true):
+    """NEW (A1): angle (degrees) between two raw 6D orientations, (..., 6) each. Both are read
+    through Gram-Schmidt (D3: GS only in the evaluation); a 6D that comes from a rotation is
+    unchanged by it. GS keeps column 1's direction and adjusts column 2 (not symmetric; the
+    symmetric alternative would be the SVD projection, compared in check_rot6d_metrics)."""
+    return rotation.rotation_angle_deg(rotation.gram_schmidt_6d(r6_pred),
+                                       rotation.gram_schmidt_6d(r6_true))
+
+def chunk_motion(off_raw, anchor_raw, dims, quats, r6=()):
     """NEW (absolute): size of the move a(t+i) - a(t-1) of one group, (N, k), in chunk_metrics'
-    units: quaternion -> degrees from the anchor, 3-D -> mm, anything else -> mean |move| raw."""
+    units: quaternion -> degrees from the anchor, 3-D -> mm, anything else -> mean |move| raw.
+    NEW (A1) r6 (rot6d_starts): 6D groups -> degrees from the anchor, as quaternions."""
     o = off_raw[..., dims]
     if len(dims) == 4 and dims[0] in quats:
         a = anchor_raw[..., dims]
         return quaternion_angle_deg(a + o, np.broadcast_to(a, o.shape)), "deg"
+    if len(dims) == 6 and dims[0] in r6:   # NEW (A1)
+        a = anchor_raw[..., dims]
+        return rotation_6d_angle_deg(a + o, np.broadcast_to(a, o.shape)), "deg"
     if len(dims) == 3:
         return np.linalg.norm(o, axis=-1) * POSITION_TO_MM, "mm"
     return np.abs(o).mean(axis=-1), "raw"
@@ -193,12 +211,12 @@ def copycat_metrics(off_pred, off_true, anchor_n, stats, names, steps=CHUNK_STEP
     stay exactly as they were."""
     scale = chunk_scale_per_dim(stats)
     anchor = unnormalise(anchor_n, stats, "action").astype(np.float64)[:, None, :]
-    quats = quaternion_starts(names)
+    quats, r6 = quaternion_starts(names), rot6d_starts(names)   # NEW (A1): r6
     m = {}
     for dims in stats["action_chunk"]["groups"]:
         name = group_name(names, dims)
-        move_pred, unit = chunk_motion(np.asarray(off_pred, np.float64) * scale, anchor, dims, quats)
-        move_true, _ = chunk_motion(np.asarray(off_true, np.float64) * scale, anchor, dims, quats)
+        move_pred, unit = chunk_motion(np.asarray(off_pred, np.float64) * scale, anchor, dims, quats, r6)
+        move_true, _ = chunk_motion(np.asarray(off_true, np.float64) * scale, anchor, dims, quats, r6)
         # move_pred, move_true: (N, k) arrays, the size of the predicted / true move at each
         # pair and chunk step, in `unit` ("mm", "deg" or "raw").
         # --- copycat: how much the prediction moves vs the truth (ratio of means, per step) ---
@@ -218,6 +236,17 @@ def standstill_ratio(m, standstill):
     the same pairs, so R0 (offsets) and the --absolute runs are directly comparable."""
     return {k.replace("chunk/huber/", "ratio_standstill/"): v / standstill[k]
             for k, v in m.items() if k.startswith("chunk/huber/")}
+
+def standstill_ratio_physical(m, standstill):
+    """NEW (A1): "x stand-still" in physical units: chunk/<group>_mm and chunk/<group>_deg of a
+    predictor ÷ the same key of stand-still, per reported step and mean, e.g.
+    ratio_standstill/kuka_pose_mm/step_01. Stand-still (a(t+i) = a(t-1)) is the same physical
+    prediction in every representation, so these ratios compare quaternion and --rot6d runs;
+    standstill_ratio (Huber, option-C units) does not, with --rot6d."""
+    return {k.replace("chunk/", "ratio_standstill/", 1): v / standstill[k]
+            for k, v in m.items()
+            if k.startswith("chunk/") and k.split("/")[1].endswith(("_mm", "_deg"))
+            and standstill.get(k)}
 
 
 # --- E: reporting ---

@@ -283,6 +283,9 @@ def main():
         save_json(chunk_base, out / "chunk_baselines.json")
         if args.absolute:   # NEW (absolute): x stand-still and the copycat check
             val_metrics.update(metrics.standstill_ratio(val_metrics, chunk_base["standstill"]))
+            # NEW (A1): x stand-still in mm and degrees (the --rot6d comparison; the Huber
+            # ratio above is in option-C 6D units then, not comparable with quaternion runs)
+            val_metrics.update(metrics.standstill_ratio_physical(val_metrics, chunk_base["standstill"]))
             val_metrics.update(metrics.copycat_metrics(pred, true, anchor_n, stats, action_names))
     else:
         val_metrics = metrics.action_metrics(predict(val), val["actions"][t], stats,
