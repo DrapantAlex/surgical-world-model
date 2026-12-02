@@ -28,6 +28,9 @@ loss is R0's (state_only.offset_loss): the logged loss and reference lines are B
 NEW (experiment 3): --loss l1 trains with L1 instead of Huber (the same target and units);
 the reference lines are computed with the same loss. The evaluation stays B's (Huber x
 stand-still, mm, degrees), so runs with either loss are measured the same way.
+NEW (Phase A1): --rot6d (needs --chunk) gives the action's orientation as 6D instead of the
+quaternion (models/data.py D2): anchor, history Δa, target and every statistic. Saved in
+config.json as "rot6d" (run_config.run_rot6d reads it for older runs as off).
 """
 import argparse
 import time
@@ -93,12 +96,17 @@ def parse_args():
     p.add_argument("--loss", choices=list(LOSSES), default="huber",   # NEW (experiment 3)
                    help="actor loss on the run's target: huber (default, as before) or l1; the "
                         "reference lines are computed with the same loss")
+    p.add_argument("--rot6d", action="store_true",   # NEW (Phase A1)
+                   help="action orientation as 6D (first two columns of R) instead of the "
+                        "quaternion, for the anchor, history, target and statistics; needs --chunk")
     p.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
     args = p.parse_args()
     if args.val_every is not None and args.val_every <= 0:
         p.error("--val-every must be a positive number of batches")
     if args.absolute and not args.chunk:   # NEW (absolute)
         p.error("--absolute needs --chunk")
+    if args.rot6d and not args.chunk:   # NEW (A1): the old E2 path measures quaternions itself
+        p.error("--rot6d needs --chunk (A1 is defined on the chunk actor)")
     # keep-ranges file checked here, before the run folder exists (as in scripts/train.py)
     if args.keep_ranges:
         if not Path(args.keep_ranges).is_file():
@@ -145,10 +153,12 @@ def prepare_data(args, out):
     Shared by main() and the section C check, so both run exactly this code."""
     root = Path(args.dataset_root)
     stats, quat_ref, keep_ranges, keep_hash = prepare_stats(
-        root, out, args.canonical_quaternion, args.keep_ranges, args.chunk, args.history)
+        root, out, args.canonical_quaternion, args.keep_ranges, args.chunk, args.history,
+        rot6d=args.rot6d)   # NEW (A1)
     splits = {s: data.load_split(s, root=root, stats=stats, quat_ref=quat_ref, with_frames=False,
                                  episodes=episodes_for(s, args.max_episodes, root),
-                                 chunk=args.chunk, keep_ranges=keep_ranges, history=args.history)
+                                 chunk=args.chunk, keep_ranges=keep_ranges, history=args.history,
+                                 rot6d=args.rot6d)   # NEW (A1)
               for s in ("train", "val")}
     reference_logs = {}
     loss = LOSSES[args.loss][0]()   # NEW (experiment 3): the lines in the run's own loss
@@ -180,7 +190,7 @@ def main():
                               args.patience, 1, args.val_every)
     schedule.pop("vis_every_checks")
 
-    state_dim, action_dim = data.feature_dims(root)
+    state_dim, action_dim = data.feature_dims(root, args.rot6d)   # NEW (A1): 9 with 6D
     F = train_split.get("chunk_factor")   # E8 / NEW (absolute, R1-C): None without --chunk
     model = build_state_only_actor(state_dim, action_dim, args.hidden, action_chunk=args.chunk,
                                    history_dim=state_dim + action_dim if args.history else 0,
@@ -260,7 +270,7 @@ def main():
     # --- D: evaluate the BEST weights: normalised metrics + mm / degrees (same code as train.py) ---
     model.load_weights(str(out / "best.weights.h5"))
     predict = lambda split: model.predict(xy(split, args.absolute)[0], batch_size=1024, verbose=0)
-    action_names = data.feature_names(root)[1]
+    action_names = data.feature_names(root, args.rot6d)[1]   # NEW (A1)
     t = val["pair_index"]
     chunk_base = None
     if args.chunk:   # NEW (B): the chunk branch of models/evaluation.evaluate, + its baselines
@@ -269,7 +279,7 @@ def main():
             pred = data.absolute_to_offsets(pred, anchor_n, val["chunk_factor"])
         true = data.chunk_targets(val, t)
         val_metrics = metrics.chunk_metrics(pred, true, anchor_n, stats, action_names)
-        chunk_base = chunk_baseline_metrics(val, stats, root)
+        chunk_base = chunk_baseline_metrics(val, stats, root, args.rot6d)   # NEW (A1)
         save_json(chunk_base, out / "chunk_baselines.json")
         if args.absolute:   # NEW (absolute): x stand-still and the copycat check
             val_metrics.update(metrics.standstill_ratio(val_metrics, chunk_base["standstill"]))
@@ -309,6 +319,7 @@ def main():
                                 "seed": args.seed, "chunk": args.chunk, "history": args.history,
                                 "absolute": args.absolute,   # NEW (absolute)
                                 "loss": args.loss,           # NEW (experiment 3)
+                                "rot6d": args.rot6d,         # NEW (A1)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"], "best_epoch": cfg["best_epoch"],
                                 "val_every": args.val_every, "best_batch": cfg["best_batch"],

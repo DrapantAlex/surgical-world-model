@@ -100,6 +100,12 @@ def run_actor_img(cfg):
     """NEW (M2): the actor's image input ("flat" or "avg"); runs saved before the option: "flat"."""
     return cfg.get("actor_img", "flat")
 
+def run_rot6d(cfg):
+    """NEW (A1): action orientation as 6D? Runs saved before the option: off (quaternion).
+    Every script that rebuilds a run passes THIS to the data functions (data.load_split's
+    checks stop a script that forgets it)."""
+    return cfg.get("rot6d", False)
+
 
 # --- C: model, losses and metrics as compiled for training ---
 def scaled_huber(factor):
@@ -132,7 +138,7 @@ def state_dim_metrics(state_names):
     return [one(i, n) for i, n in enumerate(names)]
 
 def build_model(cfg, stats):
-    state_dim, action_dim = data.feature_dims(dataset_root(cfg))
+    state_dim, action_dim = data.feature_dims(dataset_root(cfg), run_rot6d(cfg))   # NEW (A1)
     factor = delta_factor(cfg, stats)
     # NEW (Phase 2): the actor head and loss. skip-offset: the absolute output, trained on the
     #   option-C offsets (offset_loss: (â - a) * F, a(t-1) cancels) with the run's loss; the
@@ -189,11 +195,13 @@ def save_json(obj, path):
 # --- E: setting up a new run: its statistics and its evaluation schedule ---
 # Moved here from scripts/train.py on 2026-11-23 (shared with scripts/train_state_only.py), unchanged.
 def prepare_stats(root, out, canonical_quaternion=False, keep_ranges_path=None, chunk=None,
-                  history=False, state_delta=False):
+                  history=False, state_delta=False, rot6d=False):
     """The run's training-only statistics, saved in the run folder `out`; never the test split.
     compute_norm_stats raises if the train split is incomplete: no fallback here.
     Returns (stats, quat_ref, keep_ranges, keep_hash); quat_ref / keep_ranges / keep_hash are
-    None when the option is off."""
+    None when the option is off.
+    NEW (A1) rot6d: the action stats, chunk scale and history scale on the 6D action (the
+    quaternion reference is still computed on quaternions: canonicalisation comes first)."""
     root = Path(root)
     train_eps, _ = data.drop_missing_videos("train", data.get_split_episodes("train", root),
                                             root=root, verbose=False)
@@ -210,16 +218,16 @@ def prepare_stats(root, out, canonical_quaternion=False, keep_ranges_path=None, 
     if canonical_quaternion:
         quat_ref = data.compute_quat_reference(train_eps, root, keep_ranges)
         data.save_quat_reference(quat_ref, out / "quat_reference.json")
-    stats = data.compute_norm_stats(train_eps, root, quat_ref, keep_ranges)
+    stats = data.compute_norm_stats(train_eps, root, quat_ref, keep_ranges, rot6d)
     if state_delta:   # E7: Δ scale from the full train split, like the norm stats
         stats["state_delta"] = data.compute_delta_scale(train_eps, root, quat_ref, DELTA_FLOOR_C,
                                                         keep_ranges)
     if chunk:   # E8: option-C chunk scale from the full train split, like the norm stats
         stats["action_chunk"] = data.compute_chunk_scale(train_eps, root, quat_ref, chunk,
-                                                         CHUNK_FLOOR_C, keep_ranges)
+                                                         CHUNK_FLOOR_C, keep_ranges, rot6d)
     if history:   # history: per-dim std of h(t) over the full train split's pairs
         stats["history_scale"] = data.compute_history_scale(train_eps, root, stats, quat_ref,
-                                                            chunk, keep_ranges)
+                                                            chunk, keep_ranges, rot6d)
     data.save_norm_stats(stats, out / "norm_stats.json")
     return stats, quat_ref, keep_ranges, keep_hash
 

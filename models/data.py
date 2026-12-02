@@ -9,7 +9,9 @@ import av
 import numpy as np
 import pandas as pd
 
-ROOT = Path("data/open_h/Surgical/jhu/imerse/srt_tissue_lift")
+from models import rotation   # NEW (A1): 6D orientation (NumPy only)
+
+ROOT =Path("data/open_h/Surgical/jhu/imerse/srt_tissue_lift")
 CAMERA = "observation.images.endoscope.left"   # the right view is a copy
 IMG_SIZE = 224                                  # the size the model expects
 CACHE_DIR = Path("data/cache")                  # decoded, resized uint8 frames per split
@@ -28,22 +30,27 @@ def get_split_episodes(split, root=ROOT):
     start, stop = load_info(root)["splits"][split].split(":")
     return list(range(int(start), int(stop)))
 
-def feature_dims(root=ROOT):
-    """(state_dim, action_dim), read from info.json instead of hard-coding them."""
+def feature_dims(root=ROOT, rot6d=False):
+    """(state_dim, action_dim), read from info.json instead of hard-coding them.
+    NEW (A1) rot6d: the action width with every quaternion as 6D (+2 per quaternion)."""
     features = load_info(root)["features"]
-    return features["observation.state"]["shape"][0], features["action"]["shape"][0]
+    action_dim = (len(feature_names(root, rot6d=True)[1]) if rot6d
+                  else features["action"]["shape"][0])
+    return features["observation.state"]["shape"][0], action_dim
 
-def feature_names(root=ROOT):
+def feature_names(root=ROOT, rot6d=False):
     """(state_names, action_names) from info.json, e.g. "kuka_pose.x".
     Open-H nests them in one list ([[...]]), other LeRobot datasets in a dict
-    ({"motors": [...]}); "dim0", "dim1", ... if a dataset has none."""
+    ({"motors": [...]}); "dim0", "dim1", ... if a dataset has none.
+    NEW (A1) rot6d: the action's quaternions renamed as 6D (rot6d_names); the state unchanged."""
     features = load_info(root)["features"]
     def names(key):
         n = features[key].get("names")
         n = next(iter(n.values())) if isinstance(n, dict) else n
         n = n[0] if n and isinstance(n[0], list) else n
         return list(n) if n else [f"dim{i}" for i in range(features[key]["shape"][0])]
-    return names("observation.state"), names("action")
+    actions = names("action")
+    return names("observation.state"), rot6d_names(actions) if rot6d else actions
 
 def load_episode_lengths(root=ROOT):
     """Number of frames per episode, from meta/episodes.jsonl."""
@@ -61,16 +68,21 @@ def table_path(episode, root=ROOT):
     chunk = episode // info["chunks_size"]
     return root / info["data_path"].format(episode_chunk=chunk, episode_index=episode)
 
-def load_table(episode, root=ROOT, quat_ref=None):
+def load_table(episode, root=ROOT, quat_ref=None, rot6d=False):
     """Raw state and action of one episode. With quat_ref (see D1), every quaternion
     gets the sign of its reference rotation: the one place where labels are canonicalised,
-    so normalisation stats and training data always see the same values."""
+    so normalisation stats and training data always see the same values.
+    NEW (A1) rot6d (see D2): the action's quaternions become 6D, after canonicalisation (6D
+    does not depend on the sign): the one place where the representation changes, so the
+    anchor, the history's Δa, the targets and every statistic are all 6D."""
     df = pd.read_parquet(table_path(episode, root))
     states = np.stack(df["observation.state"].to_numpy()).astype(np.float32)
     actions = np.stack(df["action"].to_numpy()).astype(np.float32)
     if quat_ref is not None:
         states = canonicalise_quaternions(states, quat_ref, "observation.state")
         actions = canonicalise_quaternions(actions, quat_ref, "action")
+    if rot6d:
+        actions = quaternions_to_rot6d(actions, feature_names(root)[1])
     return states, actions
 
 
@@ -122,9 +134,9 @@ def kept_window(episode, T, keep_ranges):
         raise ValueError(f"episode {episode}: keep range {lo}..{hi} outside 0..{T - 1}")
     return lo, hi
 
-def load_kept_table(episode, root=ROOT, quat_ref=None, keep_ranges=None):
+def load_kept_table(episode, root=ROOT, quat_ref=None, keep_ranges=None, rot6d=False):
     """load_table restricted to the kept rows [lo, hi]: what every statistic sees."""
-    states, actions = load_table(episode, root, quat_ref)
+    states, actions = load_table(episode, root, quat_ref, rot6d)
     lo, hi = kept_window(episode, len(states), keep_ranges)
     return states[lo:hi + 1], actions[lo:hi + 1]
 
@@ -174,18 +186,20 @@ def unnormalise(x, stats, key):
     std = np.asarray(stats[key]["std"], dtype=np.float32)
     return x * (std + 1e-8) + mean
 
-def compute_norm_stats(episodes, root=ROOT, quat_ref=None, keep_ranges=None):
+def compute_norm_stats(episodes, root=ROOT, quat_ref=None, keep_ranges=None, rot6d=False):
     """Mean/std of state and action over the given (training) episodes only.
     Same layout as stats.json, so normalise() works with it.
     quat_ref: computed on canonicalised quaternions (must match load_split's quat_ref).
     keep_ranges (B1): only the kept rows of each episode.
+    NEW (A1) rot6d: the action stats on the 6D action (must match load_split's rot6d).
     Raises (never falls back) if any episode's table is missing."""
     missing = [ep for ep in episodes if not table_path(ep, root).exists()]
     if not episodes or missing:
         raise FileNotFoundError(
             f"cannot compute normalisation stats for {root}: {len(missing)} of "
             f"{len(episodes)} episodes have no parquet file (first: {missing[:10]})")
-    states, actions = zip(*(load_kept_table(ep, root, quat_ref, keep_ranges) for ep in episodes))
+    states, actions = zip(*(load_kept_table(ep, root, quat_ref, keep_ranges, rot6d)
+                            for ep in episodes))
     stats = {}
     for key, x in [("observation.state", np.concatenate(states)),
                    ("action", np.concatenate(actions))]:
@@ -246,16 +260,19 @@ def state_groups(names):
         groups.setdefault(base, []).append(i)
     return groups
 
-def compute_chunk_scale(episodes, root=ROOT, quat_ref=None, k=16, floor_c=0.25, keep_ranges=None):
+def compute_chunk_scale(episodes, root=ROOT, quat_ref=None, k=16, floor_c=0.25, keep_ranges=None,
+                        rot6d=False):
     """E8 (option C): scale of the chunk offsets o_i = a(t+i) - a(t-1), i = 0..k-1, from the
     given (training) episodes, raw units. One number per step and group: the group norm
     ||o_i,g||, scale = max(median, floor_c x mean). Valid t: 1 <= t <= T-k (anchor and the
     whole chunk in the same episode; with keep_ranges, T = the kept rows, so the window
-    stays inside them). Saved in norm_stats.json as "action_chunk"."""
-    groups = action_groups(feature_names(root)[1])
+    stays inside them). Saved in norm_stats.json as "action_chunk".
+    NEW (A1) rot6d: on the 6D action; the 6 dims of a 6D share one group (action_groups' prefix
+    rule: "kuka_pose.ori.c1x" .. "c2z" -> "kuka_pose.ori"), as the quaternion's 4 did."""
+    groups = action_groups(feature_names(root, rot6d)[1])
     norms = []                                       # per episode: (n_t, k, n_groups)
     for ep in episodes:
-        a = load_kept_table(ep, root, quat_ref, keep_ranges)[1].astype(np.float64)
+        a = load_kept_table(ep, root, quat_ref, keep_ranges, rot6d)[1].astype(np.float64)
         T = len(a)
         if T < k + 1:
             continue                                 # too short for one chunk
@@ -327,12 +344,13 @@ def history_changes(split, keep_ranges):
     return np.concatenate([ds, da], axis=1), ok_s, ok_a
 
 def compute_history_scale(episodes, root=ROOT, stats=None, quat_ref=None, chunk=None,
-                          keep_ranges=None):
+                          keep_ranges=None, rot6d=False):
     """Per history dim: the std of that change over the given (training) episodes' pairs (the
     run's pair rule: chunk and keep ranges), normalised units. Tables only. Saved in
-    norm_stats.json as "history_scale". Raises if a dim has std 0."""
+    norm_stats.json as "history_scale". Raises if a dim has std 0.
+    NEW (A1) rot6d: Δa(t-1) on the 6D action."""
     split = load_split("train", root=root, stats=stats, episodes=episodes, quat_ref=quat_ref,
-                       with_frames=False, chunk=chunk, keep_ranges=keep_ranges)
+                       with_frames=False, chunk=chunk, keep_ranges=keep_ranges, rot6d=rot6d)
     h, ok_s, ok_a = history_changes(split, keep_ranges)
     state_dim = split["states"].shape[1]
     # the std of the CHANGE: only real changes count (a fallback 0 is "unknown", not "still");
@@ -410,6 +428,52 @@ def canonicalise_quaternions(x, quat_ref, key):
         q = x[:, entry["start"]:entry["start"] + 4]
         q *= np.where(q @ np.asarray(entry["q"], q.dtype) < 0, -1, 1)[:, None].astype(q.dtype)
     return x
+
+# --- D2: 6D orientation (optional, train_state_only.py --rot6d; NEW (Phase A1)) ---
+# The action's quaternion [p.x p.y p.z p.w] is replaced, in place, by the first two columns of
+# its rotation matrix [p.c1x p.c1y p.c1z p.c2x p.c2y p.c2z] (models/rotation.py): continuous
+# and without double cover. Only the action; the state is unchanged. The prefix p stays, so
+# the 6 dims form one group with the quaternion's name ("kuka_pose.ori").
+ROT6D_PARTS = ("c1x", "c1y", "c1z", "c2x", "c2y", "c2z")
+
+def rot6d_names(names):
+    """Names with every quaternion (quaternion_starts) replaced by its 6 6D names.
+    Raises if there is none: the option would do nothing."""
+    starts = set(quaternion_starts(names))
+    if not starts:
+        raise ValueError(f"--rot6d requested, but no quaternion found in the action names {names}")
+    out, i = [], 0
+    while i < len(names):
+        if i in starts:
+            prefix = names[i].rsplit(".", 1)[0]
+            out += [f"{prefix}.{c}" for c in ROT6D_PARTS]
+            i += 4
+        else:
+            out.append(names[i])
+            i += 1
+    return out
+
+def rot6d_starts(names):
+    """Start index of every 6D group [<p>.c1x .. <p>.c2z] (the names of rot6d_names)."""
+    return [i for i in range(len(names) - 5)
+            if names[i:i + 6] == [f"{names[i].rsplit('.', 1)[0]}.{c}" for c in ROT6D_PARTS]]
+
+def quaternions_to_rot6d(x, names):
+    """(N, D) raw action with the names `names` -> (N, D + 2 per quaternion), float32: each
+    quaternion's 4 columns replaced in place by its 6D (rotation.quat_to_6d, float64 inside)."""
+    starts = set(quaternion_starts(names))
+    if not starts:
+        raise ValueError(f"--rot6d requested, but no quaternion found in the action names {names}")
+    cols, i = [], 0
+    while i < x.shape[1]:
+        if i in starts:
+            cols.append(rotation.quat_to_6d(x[:, i:i + 4]))
+            i += 4
+        else:
+            cols.append(x[:, i:i + 1].astype(np.float64))
+            i += 1
+    return np.concatenate(cols, axis=1).astype(np.float32)
+
 
 def save_quat_reference(ref, path):
     Path(path).write_text(json.dumps(ref, indent=2))
@@ -511,7 +575,7 @@ def cached_frames(split, episodes, camera=CAMERA, size=IMG_SIZE, root=ROOT, cach
 # --- F: many episodes (a whole split) ---
 def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episodes=None,
                use_cache=True, cache_dir=CACHE_DIR, quat_ref=None, with_frames=True, chunk=None,
-               keep_ranges=None, history=False, absolute=False):
+               keep_ranges=None, history=False, absolute=False, rot6d=False):
     """Load every episode of a split ("train" or "val") into flat arrays.
 
     Each frame is stored once (uint8). `pair_index` lists the positions t whose
@@ -535,10 +599,14 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
     NEW (Phase 2) `absolute=True` (needs `chunk`): the split carries the marker "absolute", and
     get_pairs gives the full model the state-only R1-C inputs and target: anchor_input =
     a_n(t-1) and the absolute chunk a_n(t+i) (chunk_absolute_targets) instead of the offsets.
+    NEW (A1) `rot6d=True`: the action with 6D orientation (load_table); `stats` must have been
+    computed with it. Checked: the names fit the array and the stats, and they are 6D exactly
+    when rot6d is on (a script that forgets the flag for a 6D run stops here).
     """
     check_split(split)
     if absolute and chunk is None:
         raise ValueError("absolute=True needs chunk (the absolute chunk a_n(t..t+k-1))")
+    action_names = feature_names(root, rot6d)[1]   # NEW (A1): raises if rot6d finds no quaternion
     from_cache = with_frames and use_cache and episodes is None
     if episodes is None:
         episodes = get_split_episodes(split, root)
@@ -546,7 +614,16 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
     if stats is None:
         train_eps, _ = drop_missing_videos("train", get_split_episodes("train", root),
                                            camera, root, verbose=False)
-        stats = compute_norm_stats(train_eps, root, quat_ref, keep_ranges)
+        stats = compute_norm_stats(train_eps, root, quat_ref, keep_ranges, rot6d)
+    # NEW (A1): the representation of the names, the arrays and the stats must agree
+    if len(stats["action"]["mean"]) != len(action_names):
+        raise ValueError(f"the stats have {len(stats['action']['mean'])} action dims, the "
+                         f"{'6D' if rot6d else 'quaternion'} names {len(action_names)}: "
+                         f"were they computed with the other rot6d setting?")
+    # 6D names exactly when rot6d is on, and then no quaternion left (a dataset without any
+    # quaternion is valid with rot6d off: feature_names already raised if it is on)
+    if bool(rot6d_starts(action_names)) != rot6d or (rot6d and quaternion_starts(action_names)):
+        raise ValueError(f"rot6d={rot6d} but the action names are {action_names}")
 
     # allocate once, so all frames never exist twice in memory
     lengths = load_episode_lengths(root)
@@ -557,7 +634,7 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
         frames = cached_frames(split, episodes, camera, size, root, cache_dir)
     else:
         frames = np.empty((N, size, size, 3), np.uint8)
-    state_dim, action_dim = feature_dims(root)
+    state_dim, action_dim = feature_dims(root, rot6d)
     states = np.empty((N, state_dim), np.float32)
     actions = np.empty((N, action_dim), np.float32)
     episode_index = np.empty(N, np.int64)
@@ -566,7 +643,9 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
 
     start = 0
     for ep in episodes:
-        ep_states, ep_actions = load_table(ep, root, quat_ref)
+        ep_states, ep_actions = load_table(ep, root, quat_ref, rot6d)
+        assert ep_actions.shape[1] == len(action_names), \
+            f"episode {ep}: {ep_actions.shape[1]} action columns vs {len(action_names)} names"
         T = len(ep_states)
         assert T == lengths[ep], f"episode {ep}: {T} rows vs {lengths[ep]} in episodes.jsonl"
         if with_frames and not from_cache:

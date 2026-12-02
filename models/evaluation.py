@@ -58,13 +58,13 @@ def evaluate(model, val, stats, batch_size, root, factor=None, keep_ranges=None,
     m.update(metrics.next_image_metrics(image))
     return m
 
-def chunk_baseline_metrics(val, stats, root):
+def chunk_baseline_metrics(val, stats, root, rot6d=False):
     """E8: stand-still and constant velocity on the same val pairs, through the same
-    metrics.chunk_metrics as the model (labels only)."""
+    metrics.chunk_metrics as the model (labels only). NEW (A1) rot6d: the split's 6D names."""
     t = val["pair_index"]
     true = data.chunk_targets(val, t)   # the get_pairs target, without loading frames
     anchor_n, prev_n = data.chunk_anchors(val, t)
-    names = data.feature_names(root)[1]
+    names = data.feature_names(root, rot6d)[1]
     return {who: metrics.chunk_metrics(pred, true, anchor_n, stats, names)
             for who, pred in metrics.chunk_baselines(anchor_n, prev_n, stats).items()}
 
