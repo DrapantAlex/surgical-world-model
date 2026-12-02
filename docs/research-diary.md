@@ -1865,5 +1865,47 @@ Curve (L1 units, stand-still line 1.053; one check = 1,000 batches) [M]:
 
 **Limits:** one seed (R1-C + L1 has only seed 0; the noise reference is R0's three seeds, another head). The step-1 gain is outside that range; the rest is not.
 
-**Next:** the pose timelines with the bar's and A1's predictions (where the step-1 gain comes from; whether the c1z jumps are the orientation spikes); then the plan for A2.
+**Decision (12-02):** 6D ≈ quaternion overall; −21 % on rotation at step 1 (0.003° absolute, partly jitter). **`--rot6d` is kept**, for clarity and debugging. **A2 is not needed**: it was conditional on a disappointing orientation result.
 
+**Next:** the pose timelines with the bar's and A1's predictions (GT vs predicted at steps 1 and 16; one look at whether c1z's jumps are the orientation spikes, no deep dive); then the A3 plan (a bounded output).
+
+**Prediction timelines** (`look_pose_timelines.py --runs <bar> <A1> --labels bar A1`, val 409–411; figures `outputs/analysis/pose_timelines/val_ep*_pred.png`) [M]:
+- The bar and A1 give almost the same trajectories at step 16: they overlap in position and orientation, with the same lags and overshoots. The step-16 error is largest in the approach and the retreat (up to ≈ 10 mm, ≈ 5°) and smallest in the static middle (< 1 mm, ≈ 0.1°).
+- The step-1 rotation gain is visible mainly in the **static middle**, where A1's step-1 error drops to ≈ 10⁻³° vs the bar's ≈ 3–5·10⁻³°; on the spikes both are similar. Per episode the step-1 gain is mixed: 409 0.0183 vs 0.0176° (worse), 410 0.0071 vs 0.0090°, 411 0.0140 vs 0.0153° (better). [M, visual for the phase]
+- **c1z's jumps are the orientation spikes:** on the top 5 % of per-frame rotations (47 of 935 kept frames, ≥ 0.29°), c1z is the 6D component that moves most on 100 % of them, and |Δc1z| correlates 0.99 with the rotation per frame. [M, 3 val episodes] So the c1z tail of the histograms is the per-frame jitter (whether real motion or a recording artefact is still [H]).
+
+
+### Phase A3: bounded output (plan, decided 2026-12-02)
+
+**Concept:** R1-C's head computes the change Δ̂_C = Dense(h) in option-C units, then ÷F, then + a_n(t−1). A3 bounds the change **before** ÷F and the skip: Δ̂_C = c·tanh(z/c). Option C scales every step and group to ≈ 1, so one c means "c × the step's typical move" at every step.
+
+**Decisions:**
+- **Form c·tanh(z/c)**, not c·tanh(z). For |z| ≪ c it is ≈ z, i.e. A1's head (A1 is the c → ∞ limit). c·tanh(z) would multiply the head's effective step size by c: a second change. At init z = 0 → 0: untrained = stand-still exactly.
+- **Factor (a): one c = 20**, above the real motions at every step. Option-C |target| on the train split (146,609 windows, A1's stats) [M]:
+
+| | p50 | p99 | p99.9 | max |
+|---|---|---|---|---|
+| position, step 1 / 8 / 16 | 0.36 / 0.35 / 0.33 | 4.5 / 4.4 / 4.6 | 7.5 / 6.4 / 6.7 | 25 / 17 / 10 |
+| rotation without c1z, step 1 / 8 / 16 | 0.17 / 0.17 / 0.18 | 5.1 / 4.5 / 4.6 | 16 / 12 / 12 | 85 / 30 / 31 |
+| c1z (the jitter), step 1 / 8 / 16 | 0.37 / 0.41 / 0.40 | 45 / 23 / 22 | 124 / 40 / 34 | 284 / 61 / 48 |
+
+  Share above c = 20: position 0, rotation without c1z 0.03 %, c1z 1.8 % (all dims 0.22 %). At z = 6 (position's p99.9), tanh(z/c) is still 96 % linear. Not chosen: c ≈ 300 (never binds on train: nothing to test); c per dim and step (144 numbers, closer to per-dim tuning).
+
+**My five lines** (written before the run)
+
+| | |
+|---|---|
+| Question | Does a bounded change (c·tanh(z/c), c = 20) improve or stabilise the 6D state-only actor? |
+| Hypothesis | The bound removes rare extreme predictions (e.g. the 0.77° GS/SVD outliers, overshoots) without touching typical motions. |
+| Prediction | Means ≈ A1 (±0.5 %); fewer extreme errors (lower p99 of the per-pair error); c1z spikes slightly under-predicted. |
+| Surprise | Worse step-1 rotation: the bound clips c1z jitter the actor was using. |
+| Change | `--bound 20` only (vs A1: R1-C + L1 + `--rot6d`). |
+
+**Evaluation:** the A1 table (mm, degrees, × stand-still in mm and degrees per step, copycat) vs A1 and the bar, plus the share of predicted changes above 0.9·c (saturation) and the p99 of the per-pair errors.
+
+**Code** (`--bound c` on `train_state_only.py`, default off = R1-C / A1 unchanged; needs `--absolute skip-offset`): `models/state_only.Bound(c)` = c·tanh(x/c), a fixed layer (no weights) named `change_bound`, between the head's `action_change` reshape and `FixedScale`. `build_from_config` reads `cfg.get("bound")` (older runs: None). The training script prints the share of train targets beyond c, checks that every predicted val change is ≤ c, and writes `bound/max_abs_change` and `bound/share_above_0.9c` into `val_metrics.json`; `results.csv` gets `bound`.
+
+**Checks before the run** [M]:
+- `check_bound.py` (A1's shapes and F, random inputs, the same weights in both models): untrained bounded actor = a_n(t−1) exactly. Linear region (max |z| = 1): |bounded − unbounded| = 8.36·10⁻⁴ = the tanh expansion z³/(3c²) = 8.3·10⁻⁴. Head scaled to max |z| = 400: max |Δ| = 20.0001 ≤ c (tanh rounds to 1 in float32, + the round trip through ÷F).
+- State-only smoke runs (chunk 16, history, R1-C, L1, `--rot6d`, keep ranges, `--val-every 50`), with and without `--bound 20`: both exit 0, 45,968 parameters each, untrained = a_n(t−1) exactly. With the bound: 0.39 % of the (2-episode) train targets beyond c; max predicted change 1.28, so the bounded and unbounded smoke models give the same 0.2895°. `--bound` with `--absolute skip` is refused.
+- `check_eval_unchanged compare pre-refactor` (flag off): **UNCHANGED** (E7 39, E8 51, 1c 51 keys; 0 differences).
