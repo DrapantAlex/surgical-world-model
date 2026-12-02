@@ -1672,3 +1672,48 @@ Curve (L1 units, stand-still line 1.053; one check = 1,000 batches) [M]:
 - [ ] (a) M2: pooled encoder map as the actor's image input instead of the 50,176 flat features; WM branch unchanged; behind a flag, off by default.
 - [ ] (b) WM on: this run with `next_state 1.0, next_image 0.1` (the history-run weights).
 - [ ] Seeds 1–2 for this baseline before a claim on "ties / beats state-only".
+
+## 2026-12-02
+
+Tags: **[M]** = measured on my files, **[H]** = hypothesis (not tested).
+
+### Phase 3 / M2: pooled image features for the actor (`...-skip-hist-wmoff-abs-skipoff-l1-aug-actavg-val1000-seed0`)
+
+**Run** = the M1 baseline (`...-skip-hist-wmoff-abs-skipoff-l1-aug-val1000-seed0`: image + state + history, R1-C + L1, WM off, `--augment`) + `--actor-img avg`, nothing else changed. The actor reads the global average of the 14×14×256 `simple_cnn` map (256 features) instead of the 50,176 flat features. The WM branch keeps the flat map (unused here, WM off). Started 2026-12-02 09:09, GPU 2.
+
+**Why:** after M1 the image ties state-only (0.508× vs 0.499× stand-still, one seed), but val still drifts upward after check 31 (gap 0.090 at the stop). The actor's first Dense has 12.8M weights on the image, one per (position, channel), against ≈ 7k on state + history: the capacity to recognise the training episodes by their appearance. [M for the sizes; H for the link to memorisation]
+
+**My five lines** (written before the run)
+
+| | |
+|---|---|
+| Question | Does giving the actor 256 pooled image features instead of 50,176 flat ones reduce memorisation and close the gap to state-only? |
+| Hypothesis | The remaining memorisation comes from the actor's 12.8M position-indexed image weights. Pooled features can describe what is in the scene but can hardly identify the episode |
+| Prediction | Later best check and smaller gap than the baseline (gap 0.090 at the stop); level ≤ 0.508×, possibly ≤ 0.499× (beats state-only) |
+| Surprise | Worse, mainly at step 1: *where* things are in the frame matters and averaging throws it away (next: spatial softmax) |
+| Change | The actor's image input = `GlobalAveragePooling2D` of the encoder map; encoder, WM branch, augmentation, head, loss and seed as in the baseline |
+
+**Alternatives considered:** (A) global average pooling, 256 features, no weights (**chosen**: the extreme, one-variable version of the question); (B) spatial softmax, 512 keypoint coordinates, keeps *where* (the follow-up if A loses at step 1); (C) 1×1 conv to 32 channels + flatten, 6,272 features, still position-indexed; (D) small conv + GAP, two changes at once.
+
+**Code** (`--actor-img {flat,avg}`, default `flat` = every earlier run; `run_actor_img` reads older configs as `flat`; `avg` needs `simple_cnn`): in `swm.py` section C, `Reshape((14, 14, 256), name="actor_map")` → `GlobalAveragePooling2D(name="actor_gap")`. Explicit names, so Keras's auto-names of the other layers do not shift.
+
+**Checks before the run** [M]:
+- `check_eval_unchanged compare pre-refactor` (flag off): UNCHANGED, 51 keys, 0 differences.
+- Full-option smoke runs: flag off, and flag on with history, R1-C, L1 and `--augment`: both exit 0.
+- Parameters −12,779,520 exactly (72.07M → 59.29M) = 50,176·256 − 256·256.
+- Initial weights with the flag on vs off: identical in 14 of the 15 layers with weights (encoder, WM, decoder, chunk head); the actor's first Dense differs only in shape. M2 starts from the same encoder and WM as the baseline.
+- Untrained actor = a_n(t−1) exactly (max |diff| 0).
+
+**Success signals** (the four of M1, against the M1 baseline):
+
+| signal | target |
+|---|---|
+| 1. later best check | > check 31 (6.8 epochs) |
+| 2. smaller train/val gap | < 0.090 at the stop; < 0.029 at the best check |
+| 3. mm at step 1 toward the bar | 0.092 → 0.086 |
+| 4. beat state-only | < 0.499× stand-still, < 1.453 mm |
+
+**Evaluation:** the M1 table (× stand-still, step 1, step 16, mm mean / step 1 / step 16, degrees, best check), the curve and the copycat ratios, against the M1 baseline and the state-only bar.
+
+- [ ] M2 run, seed 0: results.
+- [ ] (b) WM on from the M1 baseline: five lines, then the run.
