@@ -1790,8 +1790,17 @@ Curve (L1 units, stand-still line 1.053; one check = 1,000 batches) [M]:
 | D5 comparison | **physical units**: mm, degrees, and × stand-still in mm and degrees per step, against the state-only bar (1.453 mm, 0.384°). Option-C Huber changes units with 6D, so it is not comparable with R1-C | × stand-still in option-C Huber (not comparable) |
 
 **Steps** (one at a time, each explained before coding, smoke run after each):
-- [ ] 0. Timelines of position and orientation along val episodes (`look_pose_timelines.py`).
-- [ ] 1. `models/rotation.py` (quaternion ↔ R ↔ 6D, GS, angle) with a numerical round-trip test; the quaternion → 6D → quaternion overlay added to the timelines.
+- [x] 0. Timelines of position and orientation along val episodes (`look_pose_timelines.py`; val 409–411, R1-C L1's quaternion reference and keep ranges). The round-trip overlay moves to step 1, because it needs the conversion code. [M]
+  - The orientation barely changes within an episode: at most 3.2°, 2.6° and 10.8° from the first kept frame. Two quaternion components carry the level (x ≈ −0.8…−0.9, y ≈ 0.4…0.6), while z and w stay near 0.
+  - No sign switch within an episode. 409 and 411 are stored on the other side throughout (100 % of kept rows), and canonicalisation flips them as a whole.
+  - Motion is concentrated in the approach and retreat. The middle (≈ frames 120–250) is almost static. In 409 the keep range cuts most of the retreat; in 411 it keeps part of it.
+  - Rotation per frame is spiky: single frames up to 1–2°, with neighbours near 0. |Δp| alternates frame to frame (≈ 1.0 ↔ 1.5 mm in the approach). [M for the shape; H: teleoperation / recording rate jitter, not real motion; to check before reading per-step errors]
+- [x] 1. `models/rotation.py` (quaternion ↔ R ↔ 6D, Gram–Schmidt, the angle via atan2; NumPy, float64) and `scripts/analysis/check_rotation.py` (exit 1 on failure). On 1,730 kept action rows (train episodes 0–4, file signs) [M]:
+  - GS(6D(R)) = R to 1.1·10⁻¹⁵. The round trip q → 6D → GS → q is within 3.0·10⁻⁶°, the precision floor of the arccos in `quaternion_angle_deg`. The same holds for 10,000 random q, which exercise all four Shepperd branches (≈ 2,500 each; the data use almost only the |x| branch).
+  - `rotation_angle_deg` = `quaternion_angle_deg` on consecutive frames within 1.7·10⁻⁶°.
+  - 6D(q) = 6D(−q) exactly (0), so there is no double cover.
+  - GS of noisy (σ 0.1) and of fully random 6D: RᵀR = I to 7·10⁻¹⁴, det R = 1 to 9·10⁻¹⁶.
+  - Timelines: the round trip (black dotted) lies on the canonical quaternion. New panel: the 6 components. c1y and c2x sit near −1 and barely move, while c1x, c1z, c2y and c2z carry the changes (val 411). [M] This previews the per-component histogram check: a component near ±1 changes only to second order (cos), the others to first order (sin). [H for the size of the imbalance in the offsets]
 - [ ] 2. Data layer: the 6D action behind a flag; norm stats and the option-C chunk scale with a 6D group.
 - [ ] 3. Metrics: degrees for the 6D group (GS → R → angle); stand-still in mm and degrees per step.
 - [ ] 4. The state-only actor: two heads (`action_pos` k×3, `action_rot` k×6), each with its own skip.
