@@ -1774,3 +1774,25 @@ Curve (L1 units, stand-still line 1.053; one check = 1,000 batches) [M]:
 - **Phase B, back to the full model (with augmentation):** B1 port the best representation, WM off; B2 the image fix that won (M2 or M3); B3 separate KUKA / endo360 state paths (+ a bounded output).
 - **Phase C, the world model:** WM on vs off → loss balancing (fixed × factor, controller, latent FLARE-style WM).
 - **Phase D, thesis:** seeds for the final configurations, encoder ablation, more datasets.
+
+### Phase A1: 6D orientation on the state-only actor (plan, decided 2026-12-02)
+
+**Concept:** the action's quaternion (`kuka_pose.ori`, 4 numbers) becomes the 6D representation (Zhou et al. 2019): the first two columns of the rotation matrix R. It is continuous and has no double cover (q and −q give the same R), and Gram–Schmidt (GS) maps any 6 numbers back to a valid R. The action becomes 9-D: `[x y z | r6]`.
+
+**Decisions:**
+
+| | decision | alternative not chosen |
+|---|---|---|
+| D1 where | **in the data layer** (flag, default off): one representation change, three places. The anchor a(t−1), the history's Δa and the chunk target all become 6D | conversion inside the model and the loss (quaternion ↔ 6D in TF, at every place that touches actions) |
+| D2 skip | **additive in 6D**: r̂(t+i) = r6(t−1) + Δ̂, zero-initialised, untrained = stand-still exactly | multiplicative R(t−1)·ΔR̂: exact geometry, but a new loss and no anchor cancellation |
+| D3 GS | **L1 on the raw 6D offsets; GS only for evaluation**. The loss stays linear in (â − a), so a(t−1) cancels as in R1-C | loss on GS(r̂): nonlinear, the anchor no longer cancels |
+| D4 outputs | **two outputs, `action_pos` and `action_rot`, weights 1:1** (option C scales each group to ≈ 1) | one output, split only in the loss (no separate logs) |
+| D5 comparison | **physical units**: mm, degrees, and × stand-still in mm and degrees per step, against the state-only bar (1.453 mm, 0.384°). Option-C Huber changes units with 6D, so it is not comparable with R1-C | × stand-still in option-C Huber (not comparable) |
+
+**Steps** (one at a time, each explained before coding, smoke run after each):
+- [ ] 0. Timelines of position and orientation along val episodes (`look_pose_timelines.py`).
+- [ ] 1. `models/rotation.py` (quaternion ↔ R ↔ 6D, GS, angle) with a numerical round-trip test; the quaternion → 6D → quaternion overlay added to the timelines.
+- [ ] 2. Data layer: the 6D action behind a flag; norm stats and the option-C chunk scale with a 6D group.
+- [ ] 3. Metrics: degrees for the 6D group (GS → R → angle); stand-still in mm and degrees per step.
+- [ ] 4. The state-only actor: two heads (`action_pos` k×3, `action_rot` k×6), each with its own skip.
+- [ ] Before training: histograms of the 6D rotation offsets **per component** at steps 1, 8 and 16, with each component's spread under the shared group scale. If some components are much larger than others (as z/w were for the quaternion), a per-dimension scale is a separate run (A2), not part of A1.
