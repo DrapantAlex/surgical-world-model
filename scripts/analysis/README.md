@@ -21,6 +21,7 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 | `check_quaternion_sign.py` | Is the action quaternion sign consistent across episodes? | decision 10-20 → `--canonical-quaternion` |
 | `check_repeat_batches.py` | `--val-every`: does `.repeat()` give the same batches as plain passes? | diary 11-16 |
 | `check_val_every_weights.py` | `--val-every`: weights bitwise identical to a normal run after epoch 1? | diary 11-16 |
+| `check_rotation.py` | Phase A1 step 1: `models/rotation.py` on real and random rotations: round trip q → 6D → Gram–Schmidt → q, the new angle vs `quaternion_angle_deg`, 6D(q) = 6D(−q), GS always a rotation (exit 1 on failure) | 12-02 (Phase A1) |
 | `check_wm_off_gradient.py` | E6: with both WM weights at 0, no gradient reaches the encoder from the WM heads | decision 10-20 (E6) |
 
 ## Inspections (`look_*`): what do the data or the runs show?
@@ -35,6 +36,7 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 | `look_endo360.py` | endo360 checks 1–3: glitches, sample-and-hold, share of the error | diary 11-17 |
 | `look_frame_difference.py` | From which gap k does frame t − k clearly differ from frame t? | — (output in `outputs/analysis/frame_difference/`) |
 | `look_history_ablation.py` | History inputs: best weights of the `--history` runs evaluated with Δs, Δa or both zeroed (GPU; "full" vs `val_metrics.json` within 1e-4 relative) → `outputs/analysis/history_ablation/` | 11-20 (history experiment: which half of h(t) the actor uses) |
+| `look_pose_timelines.py` | Phase A1 steps 0–1: action position (mm), quaternion (canonical vs file sign, + the round trip via 6D), the 6D components and per-frame motion (mm, deg) along a few episodes, frames outside the keep range shaded; one summary line per episode → `outputs/analysis/pose_timelines/` | 12-02 (Phase A1) |
 | `look_standstill_baseline.py` | Stand-still error of a(t) vs a(t+h), h = 1..60 | diary 10-23; `experiment-comparison.md` |
 | `look_state_delta.py` | E7: size of the one-frame state change per dimension | diary 10-28 |
 | `look_state_groups.py` | KUKA / endo360 state curves of finished runs, from `history.csv` | — (commit `6eabc07`, 11-18; for runs before the in-training group logs) |
