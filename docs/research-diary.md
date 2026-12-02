@@ -1624,4 +1624,51 @@ Curve (L1 units, stand-still line 1.053; one check = 1,000 batches, one epoch = 
 
 **Next (Phase 3 / M1):** `--augment` (commit `4819e3a`): random zoom 1–1/0.95, rotation ±5°, UMI colour jitter with hue 0.02, training frames t and t+1 with the same parameters, val untouched; `scripts/analysis/look_augmentation.py` (checks + PNGs). Pipeline cost 26 → 73 ms per batch (smoke: +31 % time per check).
 
-- [ ] Phase 3 run: this run + `--augment`, seed 0. Watch: the best check (later than 8?), the train/val gap, mm at step 1 (0.104 → toward 0.086?).
+- [x] Phase 3 run: this run + `--augment`, seed 0. Watch: the best check (later than 8?), the train/val gap, mm at step 1 (0.104 → toward 0.086?). See the addendum below.
+
+### Addendum: Phase 3 / M1, augmentation (`...-skip-hist-wmoff-abs-skipoff-l1-aug-val1000-seed0`)
+
+**Run** = the Phase 2 run + `--augment`, nothing else changed. Code = commit **`4819e3a`**: W&B and `config.json` record `75e418c+uncommitted`, but `75e418c` changed only `CLAUDE.md`. The five augmentation files were last modified at 14:54–15:01, the run started at 15:10:51, and they were committed unchanged in `4819e3a` (15:12:54). No tracked `.py` file has changed since then (`4819e3a..HEAD` = this diary only). 77 checks (early stop), best check 31, 108.9 min. [M]
+
+**In five lines**
+
+- **The image now ties state-only (+2 %, one seed):** 0.508× vs 0.499× stand-still (+1.9 %), 1.464 vs 1.453 mm (+0.8 %), 0.388 vs 0.384° (+1.0 %). It ties but does not beat the bar, so the image still adds nothing measurable. [M, one seed]
+- **Augmentation beats no augmentation on every val metric:** 0.508× vs 0.545×, 1.464 vs 1.514 mm (−3.3 %), 0.388 vs 0.403° (−3.7 %). [M, one seed each]
+- **Most of the memorisation is gone:** best check 31 = 6.8 epochs (no aug: 8 = 1.75 epochs). From check 12 on, val L1 stays within 0.609–0.631 (no aug: 0.643 → 0.931). Train/val gap at check 54 is 0.059 (no aug: 0.564). A slow drift remains: the gap is 0.090 at the stop (check 77). [M]
+- **The gain is largest at step 1:** 0.134× vs 0.252× stand-still (state-only 0.115×). mm at step 1 is 0.092 vs 0.104 (state-only 0.086), two-thirds of the way to the bar. At step 16: 0.629× vs 0.657× (state-only 0.619×). This fits the 12-01 reading that the frames' episode-recognising features crowded out a(t−1) and Δa(t−1). [M for the numbers; H for the reading]
+- **It moves more:** copycat position 0.82 vs 0.79 (no aug), rotation 0.61 vs 0.56 (state-only: 0.84 / 0.66). [M]
+
+**Success signals (3 of 4)** [M]:
+
+| signal | target | result | |
+|---|---|---|---|
+| 1. later best check | > check 8 | check 31 (6.8 epochs) | ✓ |
+| 2. smaller train/val gap | < 0.564 (check 54) | 0.059 at check 54; 0.090 at the stop | ✓ |
+| 3. mm at step 1 toward the bar | 0.104 → 0.086 | 0.092 | ✓ |
+| 4. beat state-only (decision rule, Phase 2) | < 0.499×, < 1.453 mm | 0.508×, 1.464 mm | ✗ (tie) |
+
+| (all on the same 17,692 val pairs) | × stand-still | step 1 | step 16 | mm mean | mm step 1 | mm step 16 | deg mean | best check |
+|---|---|---|---|---|---|---|---|---|
+| **state-only R1-C + L1** (the bar) | **0.4989** | **0.115** | **0.619** | **1.453** | **0.086** | **2.872** | **0.384** | 30.3 epochs |
+| **image R1-C + L1, WM off, `--augment`** | **0.5083** | **0.134** | **0.629** | **1.464** | **0.092** | **2.874** | **0.388** | 6.8 epochs |
+| image R1-C + L1, WM off (Phase 2) | 0.5449 | 0.252 | 0.657 | 1.514 | 0.104 | 2.959 | 0.403 | 1.75 epochs |
+
+Curve (L1 units, stand-still line 1.053; one check = 1,000 batches) [M]:
+
+| check | 1 | 4 | 8 | 12 | 21 | **31 (best)** | 41 | 54 | 61 | 77 (stop) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| train L1 | 0.835 | 0.677 | 0.630 | 0.608 | 0.595 | 0.580 | 0.568 | 0.560 | 0.552 | 0.541 |
+| val L1 | 0.767 | 0.673 | 0.640 | 0.625 | 0.616 | **0.609** | 0.613 | 0.618 | 0.621 | 0.631 |
+| no aug, val L1 | 0.762 | 0.671 | **0.643** | 0.645 | 0.745 | 0.806 | 0.889 | 0.931 (stop) | – | – |
+
+- Cost: 1.41 min per check vs 1.05 (+34 %, the pipeline's TF ops). With the later stop, the run took 2× as long in total (109 vs 57 min). [M]
+- WM metrics = the copy lines exactly (`next_state_mse` = `next_state_mse_copy` = 1.56·10⁻⁴), as expected with both WM weights at 0: the heads are untrained and nothing leaks into the actor. [M]
+
+**Limits:** one seed, and the tie with state-only (+1.9 %) is in the range where R0's seed spread and the paired bootstrap matter. The best check was chosen by L1 val. The option-C Huber val minimum is at check 50 (0.505×), close to the saved 0.508×, so the checkpoint choice matters little. The val drift after check 31 says some memorisation is left.
+
+**Decision:** `--augment` is the baseline for every image-model run from now on.
+
+**Next:** two runs from this baseline, one change each, plan first:
+- [ ] (a) M2: pooled encoder map as the actor's image input instead of the 50,176 flat features; WM branch unchanged; behind a flag, off by default.
+- [ ] (b) WM on: this run with `next_state 1.0, next_image 0.1` (the history-run weights).
+- [ ] Seeds 1–2 for this baseline before a claim on "ties / beats state-only".
