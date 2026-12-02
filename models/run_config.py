@@ -96,6 +96,10 @@ def run_loss(cfg):
     """NEW (Phase 2): the actor loss (a key of LOSSES); runs saved before the option: "huber"."""
     return cfg.get("loss", "huber")
 
+def run_actor_img(cfg):
+    """NEW (M2): the actor's image input ("flat" or "avg"); runs saved before the option: "flat"."""
+    return cfg.get("actor_img", "flat")
+
 
 # --- C: model, losses and metrics as compiled for training ---
 def scaled_huber(factor):
@@ -148,7 +152,8 @@ def build_model(cfg, stats):
                                     init_seed=cfg.get("seed", 0),   # 1b/1c: seeds of the extra layers
                                     wm_mixer_blocks=cfg.get("wm_mixer_blocks", 0),   # 1c; older runs: 0
                                     history_dim=state_dim + action_dim if run_history(cfg) else 0,
-                                    absolute=absolute, chunk_factor=F)   # NEW (Phase 2)
+                                    absolute=absolute, chunk_factor=F,   # NEW (Phase 2)
+                                    actor_img=run_actor_img(cfg))        # NEW (M2)
     model.compile(optimizer=keras.optimizers.Adam(learning_rate=cfg["lr"]),
                   loss={"action_output": action_loss,   # NEW (Phase 2): was keras.losses.Huber()
                         "next_state_output": "mse" if factor is None else scaled_huber(factor),

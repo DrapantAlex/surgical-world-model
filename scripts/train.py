@@ -114,6 +114,10 @@ def parse_args():
     p.add_argument("--augment", action="store_true",                     # NEW (Phase 3)
                    help="augment the TRAINING frames t and t+1 with the same random zoom, "
                         "rotation and colour jitter (models/augment.py); val never")
+    p.add_argument("--actor-img", choices=["flat", "avg"], default="flat",   # NEW (M2)
+                   help="the actor's image input: flat = the 14x14x256 encoder map flattened "
+                        "(every earlier run); avg = global average pooling of the map (256). "
+                        "The WM branch always reads the flat map")
     p.add_argument("--keep-ranges", default=None,
                    help="CSV episode, first_visible, last_visible: use only those frames for "
                         "pairs and statistics (copied into the run folder, with its hash)")
@@ -143,6 +147,8 @@ def parse_args():
         p.error("--wm-mixer-blocks must be >= 0")
     if args.absolute and not args.chunk:   # NEW (Phase 2)
         p.error("--absolute needs --chunk")
+    if args.actor_img != "flat" and args.encoder != "simple_cnn":   # NEW (M2)
+        p.error("--actor-img avg needs the spatial map of simple_cnn (backbones are already pooled)")
     if args.state_skip and args.state_delta:
         p.error("--state-skip and --state-delta are two different state heads: choose one")
     # keep-ranges files are checked here, before the run folder exists
@@ -359,6 +365,7 @@ def train(args):
                                 "chunk": args.chunk, "history": args.history,
                                 "absolute": args.absolute, "loss": args.loss,   # NEW (Phase 2)
                                 "augment": args.augment,                        # NEW (Phase 3)
+                                "actor_img": args.actor_img,                    # NEW (M2)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"],
                                 "best_epoch": cfg["best_epoch"],

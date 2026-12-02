@@ -16,7 +16,8 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
                             latent_dim=LATENT_DIM, encoder="simple_cnn",
                             freeze_encoder=False, unfreeze_last_n=0, delta_factor=None,
                             action_chunk=None, state_skip=False, state_layers=1, init_seed=0,
-                            wm_mixer_blocks=0, history_dim=0, absolute=None, chunk_factor=None):
+                            wm_mixer_blocks=0, history_dim=0, absolute=None, chunk_factor=None,
+                            actor_img="flat"):
     # NEW (E7): delta_factor = data.state_delta_factor(stats) -> the state head predicts the
     #   change f (in Δ/scale units) and next_state = state + delta_factor * f; None = original
     # NEW (E8): action_chunk = k -> the actor predicts k offsets from a(t-1), shape (k, action_dim)
@@ -40,8 +41,15 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
     #   stand-still. Needs action_chunk. The WM branch is unchanged (action_input = a(t), no
     #   anchor). The zeros initialiser draws no seed, so the layers created after it (WM, decoder)
     #   start different from a run without the option. None = the graphs above, unchanged.
+    # NEW (M2): actor_img="avg" -> the actor reads the global average of the encoder map (256 per
+    #   image) instead of the 50,176 flat features; the WM branch keeps the flat map. No weights,
+    #   so no draw from the initialiser sequence. "flat" = the graphs above, unchanged.
     if history_dim < 0:
         raise ValueError(f"history_dim must be >= 0, got {history_dim}")
+    if actor_img not in ("flat", "avg"):
+        raise ValueError(f"actor_img must be 'flat' or 'avg', got {actor_img!r}")
+    if actor_img == "avg" and encoder != "simple_cnn":
+        raise ValueError(f"actor_img='avg' needs the spatial map of simple_cnn, not {encoder!r}")
     if absolute not in (None, "skip-offset"):
         raise ValueError(f"absolute must be None or 'skip-offset', got {absolute!r}")
     if absolute and (action_chunk is None or chunk_factor is None):
@@ -72,8 +80,14 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
                                                        # (decoder start: 4 x2 upsamplings back to img size)
 
     # --- C: actor branch (sizes only) ---
+    img_for_actor = encoded_img
+    if actor_img == "avg":
+        # NEW (M2): flat (feat_h * feat_w * C) -> map (feat_h, feat_w, C) -> mean over the positions (C)
+        C = encoded_img.shape[-1] // (feat_h * feat_w)
+        x = layers.Reshape((feat_h, feat_w, C), name="actor_map")(encoded_img)
+        img_for_actor = layers.GlobalAveragePooling2D(name="actor_gap")(x)
     actor_features = layers.Concatenate()(
-        [encoded_img, state_input, language_input]
+        [img_for_actor, state_input, language_input]
         + anchor + history)   # NEW (Phase 2): + a_n(t-1); NEW (history): + h(t)
     a_x = layers.Dense(256, activation="relu")(actor_features)
     if action_chunk is None:
