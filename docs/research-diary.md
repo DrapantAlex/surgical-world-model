@@ -1835,6 +1835,35 @@ Curve (L1 units, stand-still line 1.053; one check = 1,000 batches) [M]:
 | Change | `--rot6d` only. |
 
 **Evaluation** (comparison rule of step 3: mm and degree keys only; `ratio_standstill/step_XX` left empty for this run):
-- [ ] The A1 table vs the bar: mm and degrees (mean, step 1, step 16), × stand-still in mm and degrees per step, copycat (position and rotation), best check. The bar's physical ratios come from its saved `val_metrics.json` ÷ `chunk_baselines.json`.
-- [ ] The GS-vs-SVD print on this run (`check_rot6d_metrics --pred-run`).
+- [x] The A1 table vs the bar. See the results below.
+- [x] The GS-vs-SVD print on this run. See the results below.
+
+### Results: Phase A1 (`...-abs-skipoff-l1-rot6d-seed0`)
+
+**Run:** `config.json` records `9071a39+uncommitted`; the uncommitted part was the diary only (no tracked `.py` changed since `9071a39`). 45,968 parameters (the expected +9,248), 185 checks (early stop), best check 139 = 30.3 epochs, 9.1 min. Stand-still on the same 17,692 val pairs is identical in both runs (2.7643 mm, 0.5565°), so the pairs are the same. [M]
+
+**In five lines**
+
+- **6D ≈ quaternion overall (one seed):** 0.3828° vs 0.384° (−0.3 %), 1.463 vs 1.453 mm (+0.7 %). Both differences are within R0's seed range (3 seeds of `...-val1000-seed0/1/2`: 0.3859–0.3871°, 0.3 %; 1.4755–1.4890 mm, 0.9 %). The prediction holds formally (degrees < 0.384, mm ≈ 1.453), but neither is a measurable change. [M]
+- **One clear gain: rotation at step 1,** 0.0128° vs 0.0162° (−21 %), × stand-still 0.144 vs 0.183. R0's seed range at step 1 is 0.0169–0.0174° (3 %), so this is well outside the noise. From step 2 on: −0.2 … −1.3 %. [M for the numbers; the reason is open, see the timelines]
+- **Position slightly worse at every step** (+0.4 … +1.6 %, step 1 0.0876 vs 0.0862 mm), each within or at the edge of R0's seed range (step 1: 1.5 %). [M] Consistent with the unchanged position share of the loss (finding 1). [H]
+- **The same motion:** copycat position 0.841 vs 0.840, rotation 0.654 vs 0.659. 6D does not make the actor move more. [M]
+- **Same curve shape:** best check 139 and stop 185 in both runs, the same checks as the bar (same seed, same batch order; the logged loss is in other units: stand-still line 0.799 vs 1.053, so not comparable). [M]
+
+| (17,692 val pairs) | deg mean | deg step 1 | deg step 16 | mm mean | mm step 1 | mm step 16 | × ss deg mean / step 1 / step 16 | × ss mm mean / step 1 / step 16 | copycat pos / rot | best check |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **state-only R1-C + L1** (the bar) | 0.3840 | 0.0162 | 0.7344 | **1.4533** | **0.0862** | **2.8722** | 0.690 / 0.183 / 0.748 | **0.526 / 0.221 / 0.594** | 0.840 / 0.659 | 30.3 epochs |
+| **A1: + `--rot6d`** | **0.3828** | **0.0128** | **0.7320** | 1.4628 | 0.0876 | 2.8921 | **0.688 / 0.144 / 0.745** | 0.529 / 0.225 / 0.598 | 0.841 / 0.654 | 30.3 epochs |
+| R0 seeds 0 / 1 / 2 (noise reference) | 0.3866 / 0.3871 / 0.3859 | 0.0171 / 0.0169 / 0.0174 | | 1.4768 / 1.4890 / 1.4755 | 0.0927 / 0.0925 / 0.0913 | | | | | |
+
+`ratio_standstill/step_XX` (Huber, option C) is left empty: in 6D units for A1, not comparable (rule of step 3).
+
+- Constant velocity, as expected, differs between the representations: 0.7612° (quaternion) vs 0.7487° (6D), with identical mm (2.4522). [M]
+- **GS vs SVD on A1's predictions:** mean 8.5·10⁻³°, max 0.77° (17,692 pairs × 16 steps); the predicted columns are 90.000° apart on average (88.4–91.4°). The choice of projection is negligible on average (2 % of the mean error), and matters only for a few outlying predictions. [M]
+
+**Reading:** for the state-only actor, the quaternion was not a bottleneck. With canonical signs and option C, 6D gives the same mm and degrees, except a clear gain at step 1 in rotation. [M] The hypothesis "easier to learn" holds only for the first step. Since the rotations within an episode are small (≤ 11°) and canonicalisation already removed the sign problem, the continuity advantage of 6D has little to act on. [H]
+
+**Limits:** one seed (R1-C + L1 has only seed 0; the noise reference is R0's three seeds, another head). The step-1 gain is outside that range; the rest is not.
+
+**Next:** the pose timelines with the bar's and A1's predictions (where the step-1 gain comes from; whether the c1z jumps are the orientation spikes); then the plan for A2.
 
