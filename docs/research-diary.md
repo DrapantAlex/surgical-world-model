@@ -1669,7 +1669,7 @@ Curve (L1 units, stand-still line 1.053; one check = 1,000 batches) [M]:
 **Decision:** `--augment` is the baseline for every image-model run from now on.
 
 **Next:** two runs from this baseline, one change each, plan first:
-- [ ] (a) M2: pooled encoder map as the actor's image input instead of the 50,176 flat features; WM branch unchanged; behind a flag, off by default.
+- [x] (a) M2: pooled encoder map as the actor's image input instead of the 50,176 flat features; WM branch unchanged; behind a flag, off by default. See 2026-12-02.
 - [ ] (b) WM on: this run with `next_state 1.0, next_image 0.1` (the history-run weights).
 - [ ] Seeds 1–2 for this baseline before a claim on "ties / beats state-only".
 
@@ -1715,5 +1715,62 @@ Tags: **[M]** = measured on my files, **[H]** = hypothesis (not tested).
 
 **Evaluation:** the M1 table (× stand-still, step 1, step 16, mm mean / step 1 / step 16, degrees, best check), the curve and the copycat ratios, against the M1 baseline and the state-only bar.
 
-- [ ] M2 run, seed 0: results.
-- [ ] (b) WM on from the M1 baseline: five lines, then the run.
+- [x] M2 run, seed 0: results. See the results below.
+- [ ] (b) WM on from the M1 baseline: five lines, then the run. → moved to Phase C (roadmap below), from the M2 baseline.
+
+### Results: Phase 3 / M2 (`...-skip-hist-wmoff-abs-skipoff-l1-aug-actavg-val1000-seed0`)
+
+**Run:** code = commit **`e4d4d9f`** (`config.json`: `e4d4d9f`, no `+uncommitted`). No tracked `.py` file has changed since (`e4d4d9f..HEAD` = this diary only). Started 09:09:27, 192 checks (early stop), best check 146, 225.4 min. [M]
+
+**In five lines**
+
+- **The image actor reaches the state-only level (one seed):** 1.442 vs 1.453 mm (−0.8 %), 0.493× vs 0.499× stand-still (−1.2 %), 0.380 vs 0.384° (−1.2 %). All three are just below the bar, but **"better than state-only" is not yet established**: the margin is one seed, and the image model's seed spread is unknown. [M, one seed]
+- **Much less memorisation:** best check 146 = 31.9 epochs (M1: 31 = 6.8 epochs), about as late as state-only (30.3). At matched checks the train/val gap is about half of M1's or less: 0.017 vs 0.029 (check 31), 0.025 vs 0.059 (check 54), 0.033 vs 0.090 (check 77, M1's stop). A slow drift remains: the gap is 0.045 at the stop (check 192). [M]
+- **Pooling beats flat features on every val metric:** 0.493× vs 0.508×, 1.442 vs 1.464 mm, 0.380 vs 0.388° (M1). [M, one seed each]
+- **Step 1 improves, so the predicted surprise did not happen:** 0.106× vs 0.134× stand-still (state-only 0.115×), 0.0860 mm (M1 0.092, state-only 0.086). Averaging away *where* things are does not hurt step 1, so spatial softmax (alternative B) is not needed as a follow-up. At step 16: 0.612× (M1 0.629×, state-only 0.619×). [M]
+- **It moves like state-only:** copycat position 0.85 (M1 0.82, state-only 0.84), rotation 0.67 (M1 0.61, state-only 0.66). [M]
+
+**Success signals (4 of 4, signal 2 with a remark)** [M]:
+
+| signal | target | result | |
+|---|---|---|---|
+| 1. later best check | > check 31 (6.8 epochs) | check 146 (31.9 epochs) | ✓ |
+| 2. smaller train/val gap | < 0.090 at the stop; < 0.029 at the best check | 0.045 at the stop; 0.035 at the best check (115 checks later than M1's best; at check 31 it is 0.017) | ✓ (see remark) |
+| 3. mm at step 1 toward the bar | 0.092 → 0.086 | 0.0860 | ✓ |
+| 4. beat state-only | < 0.499×, < 1.453 mm | 0.493×, 1.442 mm | ✓ (one seed, not established) |
+
+Remark on signal 2: the gap grows with training, so the gap at the best check is not comparable when the best checks are 115 checks apart. At equal checks M2's gap is smaller throughout.
+
+| (all on the same 17,692 val pairs) | × stand-still | step 1 | step 16 | mm mean | mm step 1 | mm step 16 | deg mean | best check |
+|---|---|---|---|---|---|---|---|---|
+| **state-only R1-C + L1** (the bar) | **0.4989** | **0.115** | **0.619** | **1.453** | **0.086** | **2.872** | **0.384** | 30.3 epochs |
+| **image, `--augment`, `--actor-img avg` (M2)** | **0.4930** | **0.106** | **0.612** | **1.442** | **0.086** | **2.839** | **0.380** | 31.9 epochs |
+| image, `--augment` (M1) | 0.5083 | 0.134 | 0.629 | 1.464 | 0.092 | 2.874 | 0.388 | 6.8 epochs |
+| image, no augmentation (Phase 2) | 0.5449 | 0.252 | 0.657 | 1.514 | 0.104 | 2.959 | 0.403 | 1.75 epochs |
+
+Curve (L1 units, stand-still line 1.053; one check = 1,000 batches) [M]:
+
+| check | 1 | 4 | 8 | 12 | 21 | 31 | 54 | 77 | 97 | **146 (best)** | 192 (stop) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| train L1 | 0.815 | 0.673 | 0.629 | 0.609 | 0.600 | 0.589 | 0.576 | 0.565 | 0.560 | 0.559 | 0.559 |
+| val L1 | 0.750 | 0.669 | 0.638 | 0.624 | 0.614 | 0.607 | 0.601 | 0.598 | 0.597 | **0.595** | 0.604 |
+| M1, val L1 | 0.767 | 0.673 | 0.640 | 0.625 | 0.616 | **0.609** | 0.618 | 0.631 (stop) | – | – | – |
+
+- **Train frames are augmented, val frames are clean.** The train L1 in `history.csv` is measured on augmented frames t (and t+1), val on unaugmented ones. That is why the gap is negative at check 1 (−0.066). The gaps above are comparable between M1 and M2, since both use `--augment`, but not with the no-augmentation run (Phase 2), whose train frames are clean. [M for the setup; H for the size of the effect]
+- Cost: 1.17 min per check vs 1.41 (M1), −17 %, plausibly the smaller first actor Dense (GPU not controlled). The later stop made the run 2.1× as long in total (225 vs 109 min). [M]
+- WM metrics = the copy lines exactly (`next_state_mse` = `next_state_mse_copy` = 1.56·10⁻⁴), as expected with both WM weights at 0. [M]
+
+**Reading:** the 12.8M position-indexed weights of the actor's first Dense were what let the image model memorise the training episodes. With pooling, the actor can still see *what* is in view but not the per-position "fingerprint" of an episode. [M for the effect of removing them; H for the mechanism] The image now adds no measurable harm and possibly a small gain over state + history.
+
+**Limits:** one seed, and the −1.2 % margin over state-only is within what an unknown image-model seed spread could cover (R0's state-only spread is 0.0008 in Huber, the margin here is 0.0046; the image model's spread is likely larger). The best check was chosen by L1 val. The option-C Huber val minimum is at check 171 (0.3841 vs the saved 0.3843), so the checkpoint choice matters little. The drift after check 146 says some memorisation is left.
+
+**Decisions (2026-12-02, after the meeting with Michael):**
+- **M2 (`--augment` + `--actor-img avg`) is the new image baseline for Phase B.**
+- Seeds 1–2 for M2: not now, but in Phase D, because the actor head will change in Phase A.
+- No new image work until Phase B (B2: M2 pooling vs M3, a pretrained encoder).
+
+**Roadmap (after the meeting with Michael):**
+- **Phase A, data representation, on the state-only actor:** A1 6D orientation (actor target/output, separate position + orientation outputs, skip); A2 normalisation from the histograms (position, rotation; a common scale for the state); A3 bounded output (tanh × factor on the delta, before the skip); A4 separate input paths for position / orientation; plus timelines of positions and orientations.
+- **Phase B, back to the full model (with augmentation):** B1 port the best representation, WM off; B2 the image fix that won (M2 or M3); B3 separate KUKA / endo360 state paths (+ a bounded output).
+- **Phase C, the world model:** WM on vs off → loss balancing (fixed × factor, controller, latent FLARE-style WM).
+- **Phase D, thesis:** seeds for the final configurations, encoder ablation, more datasets.
