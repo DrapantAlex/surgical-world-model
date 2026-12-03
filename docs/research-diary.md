@@ -1909,3 +1909,34 @@ Curve (L1 units, stand-still line 1.053; one check = 1,000 batches) [M]:
 - `check_bound.py` (A1's shapes and F, random inputs, the same weights in both models): untrained bounded actor = a_n(t−1) exactly. Linear region (max |z| = 1): |bounded − unbounded| = 8.36·10⁻⁴ = the tanh expansion z³/(3c²) = 8.3·10⁻⁴. Head scaled to max |z| = 400: max |Δ| = 20.0001 ≤ c (tanh rounds to 1 in float32, + the round trip through ÷F).
 - State-only smoke runs (chunk 16, history, R1-C, L1, `--rot6d`, keep ranges, `--val-every 50`), with and without `--bound 20`: both exit 0, 45,968 parameters each, untrained = a_n(t−1) exactly. With the bound: 0.39 % of the (2-episode) train targets beyond c; max predicted change 1.28, so the bounded and unbounded smoke models give the same 0.2895°. `--bound` with `--absolute skip` is refused.
 - `check_eval_unchanged compare pre-refactor` (flag off): **UNCHANGED** (E7 39, E8 51, 1c 51 keys; 0 differences).
+
+### Results: Phase A3 (`...-abs-skipoff-l1-rot6d-bound20-seed0`)
+
+**Run:** `config.json` records `93fe7a6+uncommitted`. Started 16:09:52; the A3 code files were last modified at 15:48 and committed unchanged in **`55a0a96`** (16:10:46); no tracked `.py` changed since. 45,968 parameters, 168 checks (early stop), best check 122 = 26.6 epochs, 6.7 min. [M]
+
+Table: `look_phase_a.py --runs <bar> <A1> <A3> --labels bar A1 A3` (each run rebuilt, its own val pairs, the same 17,692 for all three; recomputed means = saved means to < 10⁻⁴ relative; `outputs/analysis/phase_a/bar_A1_A3.json`). [M]
+
+| (17,692 val pairs) | bar | A1 | **A3** |
+|---|---|---|---|
+| deg mean / step 1 / step 16 | 0.3840 / 0.0162 / 0.7344 | 0.3828 / **0.0128** / 0.7320 | 0.3860 / **0.0329** / 0.7362 |
+| deg step 1 p99 / p99.9 / max | 0.155 / 0.876 / 4.62 | 0.100 / 0.620 / 3.11 | **0.694 / 2.26 / 6.78** |
+| deg all steps p99 / p99.9 / max | 4.24 / 8.03 / 14.1 | 4.27 / 8.18 / 13.5 | 4.35 / 8.03 / 13.6 |
+| mm mean / step 1 / step 16 | 1.4533 / 0.0862 / 2.8722 | 1.4628 / 0.0876 / 2.8921 | 1.4642 / 0.0869 / 2.8901 |
+| mm all steps p99 / p99.9 / max | 8.51 / 15.6 / 28.8 | 8.55 / 16.1 / 28.9 | 8.47 / 15.7 / 28.8 |
+| × stand-still deg mean / step 1 | 0.690 / 0.183 | 0.688 / 0.144 | 0.694 / **0.371** |
+| × stand-still mm mean / step 1 | 0.526 / 0.221 | 0.529 / 0.225 | 0.530 / 0.223 |
+| copycat pos / rot | 0.840 / 0.659 | 0.841 / 0.654 | 0.828 / 0.633 |
+| max \|predicted change\| (option C) | 226 | 281 | 20.0 (bound) |
+| share of changes > 0.9 c | – | – | 0.056 % |
+
+**In five lines**
+
+- **The surprise line came true:** rotation at step 1 is 2.6× worse than A1 (0.0329 vs 0.0128°, × stand-still 0.371 vs 0.144), and its tail 7× (p99 0.69 vs 0.10°). [M]
+- **No gain in the tails:** the all-step p99/p99.9/max of mm and degrees are within ±2 % of A1, and the max error is not reduced (13.6 vs 13.5°, 28.8 vs 28.9 mm). The prediction "fewer extreme errors" does not hold. [M]
+- **Means otherwise ≈ A1:** mm 1.464 vs 1.463, degrees at step 16 0.736 vs 0.732; the actor moves a bit less (copycat rotation 0.633 vs 0.654). [M]
+- **Why: the large changes A1 predicts are real and predictable.** A1's changes > 20 (0.068 % of all) are 1,694 of 1,736 in c1z, mostly at step 1 (699). At step 1, A1's c1z change correlates 0.99 with the true one; on the 685 val pairs with |true| > 20, A1 predicts > 20 on 98 % of them (median 31.6 vs 31.8 true). Not from Δa(t−1) (corr −0.05). [M]
+- **The c1z spikes follow the tool joint:** a linear fit of the true c1z step-1 change on Δs(t) (+ Δs·s) has R² 0.96 (train) / 0.97 (val), and on the val spikes the change of state dim 7, `endo360_joint_pos[0]` (the needle driver), correlates 0.99 with it. [M] So the "jitter" of steps 0–A1 is the KUKA orientation command moving together with the tool joint in the same frame (real tool motion, or the endo360 glitches of 11-17 copied into the command). It is not unpredictable noise, and the bound at c = 20 clips exactly this information. [H for the mechanism]
+
+**Correction to earlier entries:** "c1z = jitter" (A1 histograms, timelines) should read "c1z = the per-frame orientation spikes, which follow `endo360_joint_pos` and are predictable from Δs(t)".
+
+**Limits:** one seed; the R² is of a simple linear fit (enough to show the link, not a model of it).
