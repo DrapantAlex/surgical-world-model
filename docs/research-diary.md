@@ -1940,3 +1940,31 @@ Table: `look_phase_a.py --runs <bar> <A1> <A3> --labels bar A1 A3` (each run reb
 **Correction to earlier entries:** "c1z = jitter" (A1 histograms, timelines) should read "c1z = the per-frame orientation spikes, which follow `endo360_joint_pos` and are predictable from Δs(t)".
 
 **Limits:** one seed; the R² is of a simple linear fit (enough to show the link, not a model of it).
+
+## 2026-12-03
+
+### Phase N1: shared per-group min/max normalisation (plan, decided 2026-12-03)
+
+**Run** = A1 (R1-C + L1 + `--rot6d`, chunk 16, history, keep ranges, `--val-every 1000`, canonical quaternion, seed 0) + `--norm group-minmax`, nothing else changed. Not on A3 (dropped).
+
+**My five lines** (written before the run)
+
+| | |
+|---|---|
+| Question | Does a shared per-group min/max for the state and anchor inputs (Michael) change the 6D state-only actor? |
+| Hypothesis | Only the scale of s(t) and a(t−1) changes (target, loss and history are identical), so the effect on the actor is small; it should matter more for the WM state target later. |
+| Prediction | mm and degrees ≈ A1 (±1 %); similar convergence. |
+| Surprise | A clear change: worse (compressed joints / endo360 lose resolution) or better (a common range per group helps). |
+| Change | `--norm group-minmax` only (vs A1). |
+
+**Evaluation:** the A1 table (mm, degrees, × stand-still in mm and degrees per step, copycat, best check) vs A1.
+
+**Code** (`--norm {zscore, group-minmax}` on `train.py` and `train_state_only.py`; default zscore; saved in `config.json` and `results.csv`, read by `run_config.run_norm`, older runs = zscore). `norm_stats.json` stores per dim an `offset` and a `divisor` (plus mean, std, min, max and the groups); `normalise` / `unnormalise` use them everywhere. zscore: offset = mean, divisor = std. group-minmax: offset = the dim's (min+max)/2, divisor = one value per group = max over its dims of (max−min)/2 × 1.1 (train, kept rows). Groups from `state_groups` (KUKA joints 7, endo360 1) and `action_groups` (position 3, 6D orientation 6). `chunk_factor` F = divisor / scale and `state_delta_factor` k = scale / divisor. Old stats files (mean/std only) are read as zscore (`with_zscore_fallback`); `build_model` refuses a stats/config norm mismatch; the baselines table is joined only for the same norm.
+
+**Why the target and history stay identical:** target = (a_n(t+i) − a_n(t−1)) · F = ((a(t+i) − a(t−1)) / D) · (D / scale) = o_i / scale: the offset cancels in the difference, the divisor against F. h(t) = Δx_n / std(Δx_n) = Δx_raw / std(Δx_raw): the stored `history_scale` numbers change, h(t) does not. N1 therefore changes only the inputs s_n(t) (8) and a_n(t−1) (9).
+
+**Checks before the run** [M]:
+- `check_norm.py` (A1's options, stats through `prepare_stats`): zscore through the new code = A1's saved `norm_stats.json` bit for bit (mean/std, chunk scale, history scale). unnormalise(normalise(x)) = x within 2.1·10⁻⁷ relative, both norms. Actor target zscore vs group-minmax: max |diff| 6.6·10⁻⁴ (step 1; 9·10⁻⁵ at step 8), 0.61 × the float32 rounding bound (F is largest at step 1); h(t): 1.2·10⁻³ (max |h| 47), 0.46 × the bound.
+- `plot_normalisation.py` (`outputs/figures/normalisation/`): **no range is set by a glitch**: the endo360 group has 32 glitch rows (`glitch_frames`) in the kept train rows, and its divisor is identical without them (0.41386). Divisor from min/max ÷ from p0.1/p99.9: joints 1.00, endo360 1.08, position 1.09, 6D 1.00. Val outside [−1, 1]: only endo360, 0.10 % (one val episode held slightly below the train minimum, about 200 rows at −1.00, not a glitch). **Squeeze:** joint 6 (range 3.48 rad) sets the KUKA divisor, so joints 0–5 have p0.1..p99.9 half-ranges 0.18–0.32 (joint 4: 0.177); in the 6D group c2z 0.27 and c1z 0.58; position 0.65–0.83. Decision: Michael's min/max as defined, no percentile variant.
+- `train.py` full-option smoke with `--norm group-minmax` (+ `--eval-only`) exits 0. State-only A1 smoke with `--norm group-minmax`: exit 0, 45,968 parameters (= A1), untrained = a_n(t−1) exactly on 573 val pairs.
+- `check_eval_unchanged compare pre-refactor` (flag off): **UNCHANGED** (E7 39, E8 51, 1c 51 keys; 0 differences).
