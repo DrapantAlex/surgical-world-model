@@ -49,7 +49,7 @@ from models.run_config import (LOSS_WEIGHTS, LOSSES, OUTPUTS, build_model, check
                                dataset_root, delta_factor, episodes_for, freeze_label,
                                git_commit, loss_weights, metric_name, prepare_stats,
                                run_absolute, run_history, run_keep_ranges, run_loss,
-                               run_quat_ref, save_json)
+                               run_norm, run_quat_ref, save_json)
 from models.simple_world_model.swm import WM_MIXER_KERNEL
 
 # --- 0: fixed choices (deliberately not command-line options) ---
@@ -111,6 +111,9 @@ def parse_args():
                         "on the option-C offsets")
     p.add_argument("--loss", choices=list(LOSSES), default="huber",       # NEW (Phase 2)
                    help="the actor loss (huber = every earlier run)")
+    p.add_argument("--norm", choices=list(data.NORMS), default="zscore",  # NEW (N1)
+                   help="state/action normalisation: zscore (mean/std, every earlier run) or "
+                        "group-minmax (own mid-range, one half-range x 1.1 per group)")
     p.add_argument("--augment", action="store_true",                     # NEW (Phase 3)
                    help="augment the TRAINING frames t and t+1 with the same random zoom, "
                         "rotation and colour jitter (models/augment.py); val never")
@@ -192,7 +195,7 @@ def train(args):
     root = Path(args.dataset_root)
     stats, quat_ref, keep_ranges, keep_hash = prepare_stats(
         root, out, args.canonical_quaternion, args.keep_ranges, args.chunk, args.history,
-        args.state_delta)   # the keep-ranges file was checked in parse_args
+        args.state_delta, norm=args.norm)   # keep ranges checked in parse_args; NEW (N1) norm
     train_split = data.load_split("train", root=root, stats=stats, quat_ref=quat_ref,
                                   episodes=episodes_for("train", args.max_episodes, root),
                                   chunk=args.chunk, keep_ranges=keep_ranges, history=args.history,
@@ -350,7 +353,7 @@ def train(args):
     print(f"\nbest {unit} {cfg['best_epoch']} of {cfg['epochs_run']} (batch {cfg['best_batch']}, "
           f"{cfg['best_epoch_equiv']:.2f} epochs), training {train_time_min:.1f} min\n")
     print(comparison_table(run_name, val_metrics, root, args.canonical_quaternion, chunk_base,
-                           keep_hash))
+                           keep_hash, args.norm))   # NEW (N1)
     if args.max_episodes is None:
         metrics.append_results({"run_name": run_name, "dataset": root.name,
                                 "encoder": args.encoder,
@@ -364,6 +367,7 @@ def train(args):
                                 "wm_mixer_blocks": args.wm_mixer_blocks,
                                 "chunk": args.chunk, "history": args.history,
                                 "absolute": args.absolute, "loss": args.loss,   # NEW (Phase 2)
+                                "norm": args.norm,                              # NEW (N1)
                                 "augment": args.augment,                        # NEW (Phase 3)
                                 "actor_img": args.actor_img,                    # NEW (M2)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
@@ -425,13 +429,13 @@ def eval_only(args):
                    "n_val_pairs_untrimmed": int(val["n_pairs_untrimmed"]),
                    "metrics": val_metrics, "chunk_baselines": chunk_base}, path)
         print(comparison_table(f"{args.run_name} (keep ranges)", val_metrics, root,
-                               quat_ref is not None, chunk_base, keep_hash))
+                               quat_ref is not None, chunk_base, keep_hash, run_norm(cfg)))
         print(f"\n{copy_line}")
         print(f"saved {path}")
         return
     save_json(val_metrics, out / "val_metrics_reeval.json")
     print(comparison_table(f"{args.run_name} (re-eval)", val_metrics, root, quat_ref is not None,
-                           chunk_base, keep_hash))
+                           chunk_base, keep_hash, run_norm(cfg)))   # NEW (N1)
     print(f"\n{copy_line}")
 
     saved = out / "val_metrics.json"

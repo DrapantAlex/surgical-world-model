@@ -69,10 +69,11 @@ def chunk_baseline_metrics(val, stats, root, rot6d=False):
             for who, pred in metrics.chunk_baselines(anchor_n, prev_n, stats).items()}
 
 def comparison_table(model_name, model_metrics, root, canonical=False, chunk_baselines=None,
-                     keep_hash=None):
+                     keep_hash=None, norm="zscore"):
     """The model's metrics next to the baselines (if scripts/baselines.py has been run
-    on the same dataset, quaternion convention and keep ranges; baselines.json files
-    without "dataset_root" are tissue lift, without "keep_ranges_sha256" untrimmed).
+    on the same dataset, quaternion convention, keep ranges and normalisation; baselines.json
+    files without "dataset_root" are tissue lift, without "keep_ranges_sha256" untrimmed,
+    without "norm" zscore (NEW (N1): the core metrics are in normalised units)).
     E8 chunk runs: next to their own chunk baselines, because the one-step baselines
     measure a different target."""
     columns = {model_name: model_metrics}
@@ -83,6 +84,7 @@ def comparison_table(model_name, model_metrics, root, canonical=False, chunk_bas
     if path.exists():
         baselines = json.loads(path.read_text())
         if (Path(baselines.get("dataset_root", data.ROOT)) == Path(root)
-                and baselines.get("keep_ranges_sha256") == keep_hash):
+                and baselines.get("keep_ranges_sha256") == keep_hash
+                and baselines.get("norm", "zscore") == norm):   # NEW (N1)
             columns.update(baselines["results"])
     return metrics.format_table(columns)

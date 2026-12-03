@@ -106,6 +106,12 @@ def run_rot6d(cfg):
     checks stop a script that forgets it)."""
     return cfg.get("rot6d", False)
 
+def run_norm(cfg):
+    """NEW (N1): the input normalisation (one of data.NORMS); runs saved before --norm: "zscore".
+    (A rebuilt run reads offset/divisor from its own norm_stats.json; this is for records and
+    for the checks that the file and the config agree.)"""
+    return cfg.get("norm", "zscore")
+
 
 # --- C: model, losses and metrics as compiled for training ---
 def scaled_huber(factor):
@@ -138,6 +144,8 @@ def state_dim_metrics(state_names):
     return [one(i, n) for i, n in enumerate(names)]
 
 def build_model(cfg, stats):
+    if stats["norm"] != run_norm(cfg):   # NEW (N1): the run's own stats, not another run's
+        raise ValueError(f"norm_stats.json is {stats['norm']!r}, config.json {run_norm(cfg)!r}")
     state_dim, action_dim = data.feature_dims(dataset_root(cfg), run_rot6d(cfg))   # NEW (A1)
     factor = delta_factor(cfg, stats)
     # NEW (Phase 2): the actor head and loss. skip-offset: the absolute output, trained on the
@@ -195,13 +203,16 @@ def save_json(obj, path):
 # --- E: setting up a new run: its statistics and its evaluation schedule ---
 # Moved here from scripts/train.py on 2026-11-23 (shared with scripts/train_state_only.py), unchanged.
 def prepare_stats(root, out, canonical_quaternion=False, keep_ranges_path=None, chunk=None,
-                  history=False, state_delta=False, rot6d=False):
+                  history=False, state_delta=False, rot6d=False, norm="zscore"):
     """The run's training-only statistics, saved in the run folder `out`; never the test split.
     compute_norm_stats raises if the train split is incomplete: no fallback here.
     Returns (stats, quat_ref, keep_ranges, keep_hash); quat_ref / keep_ranges / keep_hash are
     None when the option is off.
     NEW (A1) rot6d: the action stats, chunk scale and history scale on the 6D action (the
-    quaternion reference is still computed on quaternions: canonicalisation comes first)."""
+    quaternion reference is still computed on quaternions: canonicalisation comes first).
+    NEW (N1) norm: offset/divisor of the state and action (data.NORMS). The chunk scale is in raw
+    units (unchanged); the history scale is in normalised units, so its numbers follow the norm
+    (h(t) itself does not: the divisor cancels)."""
     root = Path(root)
     train_eps, _ = data.drop_missing_videos("train", data.get_split_episodes("train", root),
                                             root=root, verbose=False)
@@ -218,7 +229,7 @@ def prepare_stats(root, out, canonical_quaternion=False, keep_ranges_path=None, 
     if canonical_quaternion:
         quat_ref = data.compute_quat_reference(train_eps, root, keep_ranges)
         data.save_quat_reference(quat_ref, out / "quat_reference.json")
-    stats = data.compute_norm_stats(train_eps, root, quat_ref, keep_ranges, rot6d)
+    stats = data.compute_norm_stats(train_eps, root, quat_ref, keep_ranges, rot6d, norm)
     if state_delta:   # E7: Δ scale from the full train split, like the norm stats
         stats["state_delta"] = data.compute_delta_scale(train_eps, root, quat_ref, DELTA_FLOOR_C,
                                                         keep_ranges)

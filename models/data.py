@@ -23,7 +23,8 @@ def load_info(root=ROOT):
     return json.loads((root / "meta" / "info.json").read_text())
 
 def load_stats(root=ROOT):
-    return json.loads((root / "meta" / "stats.json").read_text())
+    """The dataset's own meta/stats.json (mean/std only): used as zscore (with_zscore_fallback)."""
+    return with_zscore_fallback(json.loads((root / "meta" / "stats.json").read_text()))
 
 def get_split_episodes(split, root=ROOT):
     """Episode indices of a split from info.json, e.g. "train": "0:180" -> 0..179."""
@@ -175,24 +176,44 @@ def load_frames(episode, camera=CAMERA, size=IMG_SIZE, root=ROOT):
 
 
 # --- D: normalisation ---
+# NEW (N1, --norm): x_n = (x - offset) / (divisor + 1e-8), per dim. zscore: offset = mean,
+# divisor = std (every run before N1). group-minmax (Michael): offset = the dim's own
+# mid-range (min+max)/2, divisor = ONE value per group = max over its dims of (max-min)/2,
+# x NORM_MARGIN, so the widest dim of a group spans ±1/1.1 on train and the group keeps its
+# geometry (x, y, z in the same units). Groups: state_groups (state), action_groups (action).
+NORMS = ("zscore", "group-minmax")
+NORM_MARGIN = 1.1
+
 def normalise(x, stats, key):
-    mean = np.asarray(stats[key]["mean"], dtype=np.float32)
-    std = np.asarray(stats[key]["std"], dtype=np.float32)
-    return (x - mean) / (std + 1e-8)
+    offset = np.asarray(stats[key]["offset"], dtype=np.float32)
+    divisor = np.asarray(stats[key]["divisor"], dtype=np.float32)
+    return (x - offset) / (divisor + 1e-8)
 
 def unnormalise(x, stats, key):
     """Exact inverse of normalise(): back to the dataset's own units."""
-    mean = np.asarray(stats[key]["mean"], dtype=np.float32)
-    std = np.asarray(stats[key]["std"], dtype=np.float32)
-    return x * (std + 1e-8) + mean
+    offset = np.asarray(stats[key]["offset"], dtype=np.float32)
+    divisor = np.asarray(stats[key]["divisor"], dtype=np.float32)
+    return x * (divisor + 1e-8) + offset
 
-def compute_norm_stats(episodes, root=ROOT, quat_ref=None, keep_ranges=None, rot6d=False):
-    """Mean/std of state and action over the given (training) episodes only.
-    Same layout as stats.json, so normalise() works with it.
+def group_divisor(lo, hi, groups):
+    """NEW (N1) group-minmax: per dim, the largest half-range (max-min)/2 of its group, x 1.1."""
+    half = (hi - lo) / 2
+    divisor = np.empty_like(half)
+    for dims in groups:
+        divisor[dims] = NORM_MARGIN * half[dims].max()
+    return divisor
+
+def compute_norm_stats(episodes, root=ROOT, quat_ref=None, keep_ranges=None, rot6d=False,
+                       norm="zscore"):
+    """Mean/std/min/max of state and action over the given (training) episodes only, and the
+    offset/divisor that normalise() uses (NEW (N1): chosen by `norm`, one of NORMS).
+    mean/std are always kept: the train-mean baseline and the inspection scripts read them.
     quat_ref: computed on canonicalised quaternions (must match load_split's quat_ref).
     keep_ranges (B1): only the kept rows of each episode.
     NEW (A1) rot6d: the action stats on the 6D action (must match load_split's rot6d).
     Raises (never falls back) if any episode's table is missing."""
+    if norm not in NORMS:
+        raise ValueError(f"unknown norm {norm!r}: one of {NORMS}")
     missing = [ep for ep in episodes if not table_path(ep, root).exists()]
     if not episodes or missing:
         raise FileNotFoundError(
@@ -200,12 +221,24 @@ def compute_norm_stats(episodes, root=ROOT, quat_ref=None, keep_ranges=None, rot
             f"{len(episodes)} episodes have no parquet file (first: {missing[:10]})")
     states, actions = zip(*(load_kept_table(ep, root, quat_ref, keep_ranges, rot6d)
                             for ep in episodes))
-    stats = {}
-    for key, x in [("observation.state", np.concatenate(states)),
-                   ("action", np.concatenate(actions))]:
+    state_names, action_names = feature_names(root, rot6d)
+    stats = {"norm": norm}
+    for key, x, groups in [
+            ("observation.state", np.concatenate(states), list(state_groups(state_names).values())),
+            ("action", np.concatenate(actions), action_groups(action_names))]:
         mean = x.mean(axis=0)
         std = np.maximum(x.std(axis=0), 1e-6)   # guard: a constant dimension would divide by ~0
-        stats[key] = {"mean": mean.tolist(), "std": std.tolist()}
+        lo, hi = x.min(axis=0), x.max(axis=0)
+        if norm == "zscore":
+            offset, divisor = mean, std
+        else:
+            offset, divisor = (lo + hi) / 2, group_divisor(lo, hi, groups)
+            if (divisor <= 0).any():
+                raise ValueError(f"{key}: groups that never move in the train split: "
+                                 f"{[g for g in groups if divisor[g[0]] <= 0]}")
+        stats[key] = {"mean": mean.tolist(), "std": std.tolist(),
+                      "min": lo.tolist(), "max": hi.tolist(), "groups": groups,
+                      "offset": offset.tolist(), "divisor": divisor.tolist()}
     return stats
 
 def compute_delta_scale(episodes, root=ROOT, quat_ref=None, floor_c=0.25, keep_ranges=None):
@@ -223,11 +256,12 @@ def compute_delta_scale(episodes, root=ROOT, quat_ref=None, floor_c=0.25, keep_r
     return {"scale": scale.tolist(), "floor_c": floor_c}
 
 def state_delta_factor(stats):
-    """k = scale / std: one unit of f (Δ / scale) in normalised-state units,
-    so next_state = state + k * f (the same 1e-8 as normalise())."""
+    """k = scale / divisor: one unit of f (Δ / scale) in normalised-state units,
+    so next_state = state + k * f (the same 1e-8 as normalise()). NEW (N1): divisor, = std
+    for zscore runs (unchanged)."""
     scale = np.asarray(stats["state_delta"]["scale"], dtype=np.float32)
-    std = np.asarray(stats["observation.state"]["std"], dtype=np.float32)
-    return scale / (std + 1e-8)
+    divisor = np.asarray(stats["observation.state"]["divisor"], dtype=np.float32)
+    return scale / (divisor + 1e-8)
 
 def action_groups(names):
     """E8: action dims that share one chunk scale. Every quaternion is one group; the other
@@ -295,10 +329,11 @@ def chunk_scale_per_dim(stats):
     return per_dim
 
 def chunk_factor(stats):
-    """F[i, d] = std_d / scale[i, group(d)], shape (k, action_dim): the chunk target is
-    (a_n(t+i) - a_n(t-1)) * F = o_i / scale (the mean cancels in the difference)."""
-    std = np.asarray(stats["action"]["std"], dtype=np.float32)
-    return (std + 1e-8) / chunk_scale_per_dim(stats)
+    """F[i, d] = divisor_d / scale[i, group(d)], shape (k, action_dim): the chunk target is
+    (a_n(t+i) - a_n(t-1)) * F = o_i / scale (the offset cancels in the difference, the divisor
+    against F). NEW (N1): divisor, = std for zscore runs (unchanged)."""
+    divisor = np.asarray(stats["action"]["divisor"], dtype=np.float32)
+    return (divisor + 1e-8) / chunk_scale_per_dim(stats)
 
 def prev2_in_episode(split, t):
     """For each position t: is t-2 in the same episode? (The rule of chunk_anchors.)"""
@@ -364,8 +399,18 @@ def compute_history_scale(episodes, root=ROOT, stats=None, quat_ref=None, chunk=
 def save_norm_stats(stats, path):
     Path(path).write_text(json.dumps(stats, indent=2))
 
+def with_zscore_fallback(stats):
+    """NEW (N1): stats saved before --norm have only mean/std: they are zscore, so
+    offset = mean and divisor = std (the same numbers normalise() used then)."""
+    stats.setdefault("norm", "zscore")
+    for key in ("observation.state", "action"):
+        stats[key].setdefault("offset", stats[key]["mean"])
+        stats[key].setdefault("divisor", stats[key]["std"])
+    return stats
+
 def load_norm_stats(path):
-    return json.loads(Path(path).read_text())
+    """A run's norm_stats.json (older runs: zscore, filled in here; the file is never rewritten)."""
+    return with_zscore_fallback(json.loads(Path(path).read_text()))
 
 
 # --- D1: quaternion sign (optional, train.py --canonical-quaternion) ---

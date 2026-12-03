@@ -15,6 +15,7 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 | Script | What it does | Supports |
 |---|---|---|
 | `check_bound.py` | Phase A3: the bounded head (`--bound c`): untrained = stand-still, linear region = the unbounded head within z³/(3c²), \|Δ\| ≤ c for any weights (exit 1 on failure) | 12-02 (Phase A3) |
+| `check_norm.py` | Phase N1: `--norm group-minmax` (A1's options, stats through `prepare_stats`): zscore through the new code = A1's saved stats bit for bit; unnormalise(normalise(x)) = x; actor target and h(t) the same under both norms within the float32 rounding bound; groups, divisors, min/max vs p0.1/p99.9 (flag > 1.25×); normalised input ranges and % val outside [−1, 1] (exit 1 on failure) | 12-03 (Phase N1) |
 | `check_camera_duplicates.py` | Are the left and right endoscope videos identical, per episode? | diary 10-12, 10-15 (left camera only) |
 | `check_eval_unchanged.py` | Did a change move any number? `save <label>` re-evaluates runs (`--eval-only`, CPU) before it, `compare <label>` after it, every key exactly (default: E7, E8, 1c) | diary 11-19 (refactor) |
 | `check_model.py` | One batch of one episode through the model: shape check, no training | — (sanity tool) |
@@ -55,6 +56,7 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 | `plot_state_distributions.py` | State ID card: absolute s(t) train vs val, per-episode ranges with the between-episode share, the one-frame change Δs in raw / z units (= the next-state error at init with `--state-skip`) / the E7 median ruler, and each joint's motion ÷ spread and share of the copy-state MSE. Train + val tables only, the run's own stats → `outputs/analysis/state_distributions/` | — (notes, state ID card, 11-26) |
 | `plot_image_distributions.py` | Image ID card, on a few evenly spaced episodes per split (decoded directly, the frame cache is never read or built): pixel values and per-frame brightness train vs val, three example pairs (small / median / large change), the one-frame change Δx and the per-pair copy-frame MSE, maps of where the image varies and changes, and the val MSE of reference predictors (constant 0.5, train mean image, copy frame) next to the trained model → `outputs/analysis/image_distributions/` | — (notes, image ID card, 11-26) |
 | `plot_step1_summary.py` | Step 1 (1a, 1b, 1c) curves from `history.csv`: KUKA ÷ copy, image ÷ copy_frame, actor Huber → `outputs/analysis/step1_summary/` | — (notes, step 1) |
+| `plot_normalisation.py` | Phase N1: the actor's inputs s_n(t), a_n(t−1), zscore vs group-minmax side by side, one figure per group: train pairs vs val pairs (log counts), train min/max and p0.1/p99.9 (kept rows), ±1, % val outside ±1; prints each state group's divisor with and without the glitch rows (`glitch_frames`) and each dim's p0.1..p99.9 half-range in group-minmax units (squeeze) → `outputs/figures/normalisation/` | 12-03 (Phase N1) |
 
 ## Reports (`report_*`): generated documentation
 

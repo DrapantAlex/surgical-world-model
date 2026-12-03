@@ -105,6 +105,9 @@ def parse_args():
     p.add_argument("--bound", type=float, default=None,   # NEW (Phase A3)
                    help="bound the predicted change in option-C units: c * tanh(z / c) before the "
                         "skip; needs --absolute skip-offset; default: unbounded (R1-C)")
+    p.add_argument("--norm", choices=list(data.NORMS), default="zscore",   # NEW (N1)
+                   help="state/action normalisation: zscore (mean/std, every earlier run) or "
+                        "group-minmax (own mid-range, one half-range x 1.1 per group)")
     p.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
     args = p.parse_args()
     if args.val_every is not None and args.val_every <= 0:
@@ -162,7 +165,7 @@ def prepare_data(args, out):
     root = Path(args.dataset_root)
     stats, quat_ref, keep_ranges, keep_hash = prepare_stats(
         root, out, args.canonical_quaternion, args.keep_ranges, args.chunk, args.history,
-        rot6d=args.rot6d)   # NEW (A1)
+        rot6d=args.rot6d, norm=args.norm)   # NEW (A1), NEW (N1)
     splits = {s: data.load_split(s, root=root, stats=stats, quat_ref=quat_ref, with_frames=False,
                                  episodes=episodes_for(s, args.max_episodes, root),
                                  chunk=args.chunk, keep_ranges=keep_ranges, history=args.history,
@@ -321,7 +324,7 @@ def main():
           f"{cfg['best_epoch_equiv']:.2f} epochs)\n")
     if args.chunk:
         print(comparison_table(args.run_name, val_metrics, root, args.canonical_quaternion,
-                               chunk_base, keep_hash))
+                               chunk_base, keep_hash, args.norm))   # NEW (N1)
     else:
         print(metrics.format_table({args.run_name: val_metrics}))
 
@@ -345,6 +348,7 @@ def main():
                                 "loss": args.loss,           # NEW (experiment 3)
                                 "rot6d": args.rot6d,         # NEW (A1)
                                 "bound": args.bound,         # NEW (A3)
+                                "norm": args.norm,           # NEW (N1)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"], "best_epoch": cfg["best_epoch"],
                                 "val_every": args.val_every, "best_batch": cfg["best_batch"],
