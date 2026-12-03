@@ -15,6 +15,7 @@ from tensorflow.keras import layers
 HIDDEN = 256   # same width as the actor head in swm.py (section C)
 ABSOLUTE = ("skip", "direct", "skip-offset")   # NEW (absolute): R1, R2, R1-C
 Z_LOSS = ("skip", "direct")   # trained on the z-scored absolute chunk; skip-offset: on R0's offsets
+TANH_CLIP = 1e-6   # NEW (A3b): a_n(t-1) clipped to |a| <= 1 - TANH_CLIP before atanh
 
 
 class FixedScale(layers.Layer):
@@ -41,6 +42,18 @@ class Bound(layers.Layer):
         return self.c * keras.ops.tanh(x / self.c)
 
 
+class TanhSkip(layers.Layer):
+    """NEW (A3b): the skip INSIDE a tanh, a FIXED layer (no weights) on the final absolute output:
+    â = tanh(atanh(a_n(t-1)) + Δ). Needs actions in (-1, 1) (--norm group-minmax); a_n(t-1) is
+    clipped to |a| <= 1 - TANH_CLIP first (safety). Δ = 0 -> â = a_n(t-1) (to float32 rounding),
+    so the zero-initialised head is stand-still; dâ/dΔ = 1 - â² (the step shrinks near the edges).
+    |â| <= 1 always; strictly < 1 while |atanh(a) + Δ| < ~9 (float32 tanh rounds to 1 beyond)."""
+    def call(self, inputs):
+        anchor, delta = inputs
+        a = keras.ops.clip(anchor, -1.0 + TANH_CLIP, 1.0 - TANH_CLIP)
+        return keras.ops.tanh(keras.ops.arctanh(a) + delta)
+
+
 def offset_loss(factor, base=keras.losses.huber):
     """NEW (absolute, R1-C): R0's loss on an absolute prediction. y_true = a_n(t+i), y_pred =
     â_n(t+i), both z-units; base on (â - a) * F = base on (Δ̂_C - offset_C): a(t-1) cancels.
@@ -56,7 +69,8 @@ def offset_loss(factor, base=keras.losses.huber):
 
 
 def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=None,
-                           history_dim=0, absolute=None, chunk_factor=None, bound=None):
+                           history_dim=0, absolute=None, chunk_factor=None, bound=None,
+                           tanh_output=False):
     # NEW (B): action_chunk = k -> k offsets from a(t-1), shape (k, action_dim), as swm.py (E8);
     #   history_dim = len(h(t)) = state_dim + action_dim -> one more Input, appended LAST to
     #   the actor's concat (the order of swm.py). 0 / None: the old E2 graph, unchanged.
@@ -72,6 +86,9 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
     #   None: the graphs above, unchanged.
     # NEW (A3) bound = c (needs "skip-offset"): the change in option-C units goes through
     #   Bound(c) = c * tanh(z / c) BEFORE FixedScale and the skip. None: R1-C's head, unchanged.
+    # NEW (A3b) tanh_output (needs "skip-offset", not with bound): the skip inside a tanh on the
+    #   final output, TanhSkip: â = tanh(atanh(a_n(t-1)) + Δ̂_C / F) instead of a_n(t-1) + Δ̂_C / F.
+    #   The head, FixedScale, the loss and the target are R1-C's. False: R1-C, unchanged.
     if history_dim < 0:
         raise ValueError(f"history_dim must be >= 0, got {history_dim}")
     if absolute is not None and (absolute not in ABSOLUTE or action_chunk is None):
@@ -82,6 +99,9 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
     if bound is not None and (absolute != "skip-offset" or not bound > 0):   # NEW (A3)
         raise ValueError(f"bound needs absolute='skip-offset' (option-C units) and c > 0, "
                          f"got bound={bound!r}, absolute={absolute!r}")
+    if tanh_output and (absolute != "skip-offset" or bound is not None):   # NEW (A3b)
+        raise ValueError(f"tanh_output needs absolute='skip-offset' and no bound, "
+                         f"got absolute={absolute!r}, bound={bound!r}")
     state_input = keras.Input(shape=(state_dim,), name="state_input")
     anchor = ([keras.Input(shape=(action_dim,), name="anchor_input")]      # NEW (absolute)
               if absolute else [])
@@ -104,7 +124,10 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
         if absolute == "skip-offset":   # R1-C: option-C units -> z-units
             delta = FixedScale(chunk_factor, name="offset_to_z")(delta)
         repeated = layers.RepeatVector(action_chunk, name="anchor_repeat")(anchor[0])
-        action_output = layers.Add(name="action_output")([repeated, delta])
+        if tanh_output:   # NEW (A3b): the skip inside the tanh
+            action_output = TanhSkip(name="action_output")([repeated, delta])
+        else:
+            action_output = layers.Add(name="action_output")([repeated, delta])
     else:
         # NEW (B): one Dense for the whole chunk, then (k, action_dim); same names as swm.py.
         # R2 ("direct") uses exactly this head: only its input (a(t-1)) and target differ
@@ -123,4 +146,5 @@ def build_from_config(cfg, state_dim, action_dim, chunk_factor=None):
         state_dim, action_dim, cfg.get("hidden", HIDDEN), action_chunk=cfg.get("chunk"),
         history_dim=state_dim + action_dim if cfg.get("history", False) else 0,
         absolute=cfg.get("absolute"), chunk_factor=chunk_factor,
-        bound=cfg.get("bound"))   # NEW (A3): runs saved before the option: None (unbounded)
+        bound=cfg.get("bound"),   # NEW (A3): runs saved before the option: None (unbounded)
+        tanh_output=cfg.get("tanh_output", False))   # NEW (A3b): older runs: off (R1-C's Add)

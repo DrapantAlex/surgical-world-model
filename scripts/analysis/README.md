@@ -16,6 +16,7 @@ Moved here from `scripts/` on 2026-11-19; diary entries before that date use the
 |---|---|---|
 | `check_bound.py` | Phase A3: the bounded head (`--bound c`): untrained = stand-still, linear region = the unbounded head within z³/(3c²), \|Δ\| ≤ c for any weights (exit 1 on failure) | 12-02 (Phase A3) |
 | `check_norm.py` | Phase N1: `--norm group-minmax` (A1's options, stats through `prepare_stats`): zscore through the new code = A1's saved stats bit for bit; unnormalise(normalise(x)) = x; actor target and h(t) the same under both norms within the float32 rounding bound; groups, divisors, min/max vs p0.1/p99.9 (flag > 1.25×); normalised input ranges and % val outside [−1, 1] (exit 1 on failure) | 12-03 (Phase N1) |
+| `check_tanh_output.py` | Phase A3b: the tanh output (`--tanh-output`, `TanhSkip`) with N1's stats and real val inputs: untrained = a_n(t−1) within 1e-6, small Δ gives â − a = (1 − a²)Δ, \|â\| ≤ 1 for any weights (and how many round to ±1), % of targets outside (−1, 1) on train and val (exit 1 on failure) | 12-03 (Phase A3b) |
 | `check_camera_duplicates.py` | Are the left and right endoscope videos identical, per episode? | diary 10-12, 10-15 (left camera only) |
 | `check_eval_unchanged.py` | Did a change move any number? `save <label>` re-evaluates runs (`--eval-only`, CPU) before it, `compare <label>` after it, every key exactly (default: E7, E8, 1c) | diary 11-19 (refactor) |
 | `check_model.py` | One batch of one episode through the model: shape check, no training | — (sanity tool) |

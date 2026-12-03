@@ -34,6 +34,11 @@ config.json as "rot6d" (run_config.run_rot6d reads it for older runs as off).
 NEW (Phase A3): --bound c (needs --absolute skip-offset) bounds the predicted change in option-C
 units, c * tanh(z / c), before the skip (models/state_only.Bound). Prints the share of train
 targets above c; val_metrics.json gets bound/max_abs_change and bound/share_above_0.9c.
+NEW (Phase A3b): --tanh-output (needs --absolute skip-offset and --norm group-minmax; not with
+--bound) puts the skip inside a tanh on the final output, â = tanh(atanh(a_n(t-1)) + Δ)
+(models/state_only.TanhSkip); the head, loss and target are R1-C's. Prints the % of the
+actor targets a_n(t+i) outside (-1, 1) (unreachable); untrained = a_n(t-1) within 1e-6;
+val_metrics.json gets tanh/max_abs_output and tanh/share_above_0.95 (+ the targets' share).
 """
 import argparse
 import time
@@ -105,6 +110,9 @@ def parse_args():
     p.add_argument("--bound", type=float, default=None,   # NEW (Phase A3)
                    help="bound the predicted change in option-C units: c * tanh(z / c) before the "
                         "skip; needs --absolute skip-offset; default: unbounded (R1-C)")
+    p.add_argument("--tanh-output", action="store_true",   # NEW (Phase A3b)
+                   help="the skip inside a tanh on the final output: tanh(atanh(a(t-1)) + change "
+                        "÷ F); needs --absolute skip-offset and --norm group-minmax; not with --bound")
     p.add_argument("--norm", choices=list(data.NORMS), default="zscore",   # NEW (N1)
                    help="state/action normalisation: zscore (mean/std, every earlier run) or "
                         "group-minmax (own mid-range, one half-range x 1.1 per group)")
@@ -118,6 +126,10 @@ def parse_args():
         p.error("--rot6d needs --chunk (A1 is defined on the chunk actor)")
     if args.bound is not None and (args.absolute != "skip-offset" or args.bound <= 0):   # NEW (A3)
         p.error("--bound needs --absolute skip-offset (option-C units) and a value > 0")
+    if args.tanh_output and (args.absolute != "skip-offset" or args.norm != "group-minmax"
+                             or args.bound is not None):   # NEW (A3b)
+        p.error("--tanh-output needs --absolute skip-offset and --norm group-minmax (with zscore "
+                "the actions are not in (-1, 1)), and not --bound")
     # keep-ranges file checked here, before the run folder exists (as in scripts/train.py)
     if args.keep_ranges:
         if not Path(args.keep_ranges).is_file():
@@ -206,7 +218,15 @@ def main():
     model = build_state_only_actor(state_dim, action_dim, args.hidden, action_chunk=args.chunk,
                                    history_dim=state_dim + action_dim if args.history else 0,
                                    absolute=args.absolute, chunk_factor=F,   # NEW (absolute)
-                                   bound=args.bound)                         # NEW (A3)
+                                   bound=args.bound,                         # NEW (A3)
+                                   tanh_output=args.tanh_output)             # NEW (A3b)
+    tanh_targets = {}
+    if args.tanh_output:   # NEW (A3b): targets the tanh cannot reach (|a| >= 1)
+        for s, split in (("train", train_split), ("val", val)):
+            y = np.abs(data.chunk_absolute_targets(split, split["pair_index"]))
+            tanh_targets[f"tanh_targets_outside_{s}_pct"] = float(100 * np.mean(y >= 1))
+            print(f"--tanh-output: {tanh_targets[f'tanh_targets_outside_{s}_pct']:.4f} % of the {s} "
+                  f"targets a_n(t+i) outside (-1, 1) (max |a| {y.max():.4f})")
     if args.bound is not None:   # NEW (A3): how much of the train target lies beyond the bound
         y_abs = np.abs(data.chunk_targets(train_split, train_split["pair_index"]))
         print(f"--bound {args.bound:g}: {100 * np.mean(y_abs > args.bound):.3f} % of the train "
@@ -214,10 +234,18 @@ def main():
     if args.absolute in ("skip", "skip-offset"):   # NEW (absolute): untrained R1 / R1-C = stand-still
         x_val = xy(val, args.absolute)[0]
         pred0 = model.predict(x_val, batch_size=1024, verbose=0)
-        if not np.array_equal(pred0, np.broadcast_to(x_val["anchor_input"][:, None], pred0.shape)):
+        anchor0 = np.broadcast_to(x_val["anchor_input"][:, None], pred0.shape)
+        if args.tanh_output:   # NEW (A3b): tanh(atanh(a)) = a only to float32 rounding
+            err0 = float(np.abs(pred0.astype(np.float64) - anchor0).max())
+            if err0 > 1e-6:
+                raise SystemExit(f"--tanh-output: the untrained prediction is {err0:.2e} from a_n(t-1)")
+            print(f"--tanh-output: untrained prediction = a_n(t-1) within {err0:.1e} on all "
+                  f"{len(pred0)} val pairs (stand-still)")
+        elif not np.array_equal(pred0, anchor0):
             raise SystemExit(f"--absolute {args.absolute}: the untrained prediction is not a_n(t-1) exactly")
-        print(f"--absolute {args.absolute}: untrained prediction = a_n(t-1) exactly on all "
-              f"{len(pred0)} val pairs (stand-still)")
+        else:
+            print(f"--absolute {args.absolute}: untrained prediction = a_n(t-1) exactly on all "
+                  f"{len(pred0)} val pairs (stand-still)")
     monitor = MONITOR if new_mode(args) else MONITOR_E2
     # the actor loss of scripts/train.py (NEW (experiment 3): or L1, --loss);
     # NEW (absolute, R1-C): R0's loss on the absolute output, via the offsets
@@ -230,6 +258,7 @@ def main():
                            if new_mode(args) else None))
 
     cfg = {**vars(args), "model_type": "state_only", "encoder": "state_only",
+           **tanh_targets,   # NEW (A3b): {} without --tanh-output
            "monitor": monitor, "params_total": int(model.count_params()),
            "n_train_pairs": int(len(train_split["pair_index"])),
            "n_val_pairs": int(len(val["pair_index"])),
@@ -291,6 +320,16 @@ def main():
     chunk_base = None
     if args.chunk:   # NEW (B): the chunk branch of models/evaluation.evaluate, + its baselines
         pred, anchor_n = predict(val), data.chunk_anchors(val, t)[0]
+        if args.tanh_output:   # NEW (A3b): the absolute outputs, before the offset conversion
+            out_abs, y_abs = np.abs(pred), np.abs(data.chunk_absolute_targets(val, t))
+            if out_abs.max() > 1:
+                raise SystemExit(f"--tanh-output: an output is {out_abs.max():.6f} (> 1)")
+            tanh_metrics = {"tanh/max_abs_output": float(out_abs.max()),
+                            "tanh/share_above_0.95": float(np.mean(out_abs > 0.95)),
+                            "tanh/share_above_0.95_targets": float(np.mean(y_abs > 0.95))}
+            print(f"--tanh-output: max |â| {out_abs.max():.6f}; share > 0.95: outputs "
+                  f"{100 * tanh_metrics['tanh/share_above_0.95']:.3f} %, targets "
+                  f"{100 * tanh_metrics['tanh/share_above_0.95_targets']:.3f} %")
         if args.absolute:   # NEW (absolute): back to option-C offsets, then B's metrics
             pred = data.absolute_to_offsets(pred, anchor_n, val["chunk_factor"])
         if args.bound is not None:   # NEW (A3): pred = the bounded change itself (option C)
@@ -311,6 +350,8 @@ def main():
             val_metrics.update(metrics.copycat_metrics(pred, true, anchor_n, stats, action_names))
         if args.bound is not None:   # NEW (A3)
             val_metrics.update(bound_metrics)
+        if args.tanh_output:   # NEW (A3b)
+            val_metrics.update(tanh_metrics)
     else:
         val_metrics = metrics.action_metrics(predict(val), val["actions"][t], stats,
                                              metrics.has_tissue_lift_layout(root), action_names)
@@ -349,6 +390,7 @@ def main():
                                 "rot6d": args.rot6d,         # NEW (A1)
                                 "bound": args.bound,         # NEW (A3)
                                 "norm": args.norm,           # NEW (N1)
+                                "tanh_output": args.tanh_output,   # NEW (A3b)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"], "best_epoch": cfg["best_epoch"],
                                 "val_every": args.val_every, "best_batch": cfg["best_batch"],

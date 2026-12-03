@@ -1941,6 +1941,8 @@ Table: `look_phase_a.py --runs <bar> <A1> <A3> --labels bar A1 A3` (each run reb
 
 **Limits:** one seed; the R² is of a simple linear fit (enough to show the link, not a model of it).
 
+**Decision (A3):** tested, negative: the cap on the CHANGE cut correct predictions. `--bound` stays in the code, off by default; not used further.
+
 ## 2026-12-03
 
 ### Phase N1: shared per-group min/max normalisation (plan, decided 2026-12-03)
@@ -1968,3 +1970,54 @@ Table: `look_phase_a.py --runs <bar> <A1> <A3> --labels bar A1 A3` (each run reb
 - `plot_normalisation.py` (`outputs/figures/normalisation/`): **no range is set by a glitch**: the endo360 group has 32 glitch rows (`glitch_frames`) in the kept train rows, and its divisor is identical without them (0.41386). Divisor from min/max ÷ from p0.1/p99.9: joints 1.00, endo360 1.08, position 1.09, 6D 1.00. Val outside [−1, 1]: only endo360, 0.10 % (one val episode held slightly below the train minimum, about 200 rows at −1.00, not a glitch). **Squeeze:** joint 6 (range 3.48 rad) sets the KUKA divisor, so joints 0–5 have p0.1..p99.9 half-ranges 0.18–0.32 (joint 4: 0.177); in the 6D group c2z 0.27 and c1z 0.58; position 0.65–0.83. Decision: Michael's min/max as defined, no percentile variant.
 - `train.py` full-option smoke with `--norm group-minmax` (+ `--eval-only`) exits 0. State-only A1 smoke with `--norm group-minmax`: exit 0, 45,968 parameters (= A1), untrained = a_n(t−1) exactly on 573 val pairs.
 - `check_eval_unchanged compare pre-refactor` (flag off): **UNCHANGED** (E7 39, E8 51, 1c 51 keys; 0 differences).
+
+### Results: Phase N1 (`...-abs-skipoff-l1-rot6d-gminmax-seed0`)
+
+`look_phase_a.py --runs <A1> <N1> --labels A1 N1` (each run rebuilt on its own val pairs, 17,692, the same for both; recomputed means = `val_metrics.json`, rel diff 0) → `outputs/analysis/phase_a/A1_N1.json`. [M]
+
+| (17,692 val pairs) | A1 (zscore) | **N1 (group-minmax)** | N1 vs A1 |
+|---|---|---|---|
+| mm mean / step 1 / step 16 | 1.4628 / 0.0876 / 2.8921 | **1.4431 / 0.0850 / 2.8528** | −1.3 % / −3.0 % / −1.4 % |
+| deg mean / step 1 / step 16 | 0.3828 / 0.0128 / 0.7320 | **0.3787 / 0.0123 / 0.7237** | −1.1 % / −3.9 % / −1.1 % |
+| × stand-still mm mean / step 1 / step 16 | 0.529 / 0.225 / 0.598 | 0.522 / 0.218 / 0.590 | −1.3 % / −2.9 % / −1.4 % |
+| × stand-still deg mean / step 1 / step 16 | 0.688 / 0.144 / 0.745 | 0.681 / 0.139 / 0.737 | −1.1 % / −3.5 % / −1.1 % |
+| mm all steps p99 / p99.9 / max | 8.55 / 16.07 / 28.90 | 8.54 / 16.07 / 29.15 | ≈ |
+| deg all steps p99 / p99.9 / max | 4.27 / 8.18 / 13.55 | 4.26 / 8.12 / 13.42 | ≈ |
+| deg step 1 p99 / p99.9 / max | 0.100 / 0.620 / 3.11 | 0.106 / 0.623 / 3.11 | ≈ |
+| copycat pos / rot | 0.841 / 0.654 | 0.829 / 0.654 | |
+| best check (epochs) | 139 (30.3) | 171 (37.3) | later |
+
+**In five lines**
+
+- N1 is at least as good as A1 and probably slightly better (−1.3 % mm, −1.1 % deg, −3 to −4 % at step 1). [M]
+- The differences exceed R0's 3-seed spread (0.9 % mm, 0.3 % deg), but it is one seed each. [M]
+- No sign of the "compressed joints" surprise: nothing got worse, the tails are unchanged. [M]
+- Best check later (37 vs 30 epochs): weak evidence (the early-stopping check is noisy). [M]
+- The prediction (±1 %) is just missed on the means, in N1's favour; the hypothesis (a small effect on the actor) holds. [M]
+
+**Decision (12-03):** N1 (`--norm group-minmax`) is **adopted as the new base**. No extra seeds now: seeds only for the final configurations (Phase D).
+
+### Phase A3b: Michael's tanh, done properly (plan, decided 2026-12-03)
+
+**Run** = N1 (A1 + `--norm group-minmax`, the new base) + `--tanh-output`, seed 0, nothing else changed.
+
+**Why not A3 again, and why not tanh(a + Δ):** A3 capped the CHANGE and cut correct predictions. tanh(a_n(t−1) + Δ) would shrink the pose at Δ = 0 (0.9 → 0.716, ~16 mm off) and break stand-still. A3b puts the skip INSIDE the tanh: â(t+i) = tanh(atanh(a_n(t−1)) + Δ_i), so Δ = 0 gives back a_n(t−1), and every output is bounded.
+
+**My five lines** (written before the run)
+
+| | |
+|---|---|
+| Question | Does a tanh on the final absolute output (skip inside the tanh) keep N1's accuracy while bounding every output? |
+| Hypothesis | Yes: the outputs now live in a fixed range and the skip is kept, so nothing correct is cut (unlike A3). |
+| Prediction | mm and degrees ≈ N1 (±2 %); every output in (−1, 1). |
+| Surprise | Worse near the edges of the range (the same Δ moves the output by a factor 1 − a², 17 % at 0.91). |
+| Change | â = tanh(atanh(a_n(t−1)) + Δ) instead of a_n(t−1) + Δ (vs N1). |
+
+**Evaluation:** `look_phase_a.py` A1 / N1 / A3b: mm, degrees, × stand-still in mm and degrees per step, p99 per-pair error, copycat, best check, and the share of outputs with |â| > 0.95 (near the edges).
+
+**Code** (`--tanh-output` on `train_state_only.py`, default off = R1-C / N1 unchanged; refused unless `--absolute skip-offset` and `--norm group-minmax`, refused with `--bound`). A flag rather than a new `--absolute` value: the run stays `skip-offset`, so the inputs, target a_n(t+i), loss (L1 on (â − a)·F, R0's option-C loss) and evaluation (`absolute_to_offsets`) are R1-C's unchanged. `models/state_only.TanhSkip`: a fixed layer (no weights) that replaces R1-C's `Add`, â = tanh(atanh(clip(a, ±(1 − 1e-6))) + Δ), Δ = the zero-initialised option-C head ÷ F (`FixedScale`, as R1-C). `build_from_config` reads `cfg.get("tanh_output", False)`. The training script prints the % of targets outside (−1, 1) on train and val (saved in `config.json`), checks untrained = a_n(t−1) within 1e-6, stops if any val |â| > 1, and writes `tanh/max_abs_output`, `tanh/share_above_0.95` (+ the targets' share) into `val_metrics.json`; `results.csv` gets `tanh_output`. `look_phase_a.py` shows max |â| and the share > 0.95 for every group-minmax run. `--bound` (A3) stays in the code, off by default. float32: |â| ≤ 1 always; strictly < 1 only while |atanh(a) + Δ| < ~9.
+
+**Checks before the run** [M]:
+- `check_tanh_output.py` (N1's stats, shapes and F; N1's real val inputs, 17,692 pairs): untrained A3b = a_n(t−1) within 1.2·10⁻⁷. Small change (max |Δ| = 10⁻³): â − a = (1 − a²)Δ within 2·10⁻⁴ of max |Δ| (the edge factor; at the largest val anchor, |a| = 0.882, it is 0.223). Head scaled to max |Δ| = 100: every |â| ≤ 1 (0.6 % of the outputs round to exactly ±1 in float32).
+- Targets a_n(t+i) outside (−1, 1): **0 %** on train and val (max |a| 0.909 train, 0.882 val); above 0.95: 0 % on both. So outputs above 0.95 would be overshoot, not fit.
+- State-only smoke (N1's flags + `--tanh-output`): exit 0, 45,968 parameters (= N1), untrained = a_n(t−1) within 1.8·10⁻⁷ on 573 val pairs, max |â| 0.68. `--tanh-output` with zscore, and with `--bound`, is refused. `train.py` full-option smoke: exit 0. `look_phase_a.py` reads the A3b smoke run (rel diff 0).

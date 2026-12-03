@@ -8,7 +8,9 @@ For each run (rebuilt from its own config, stats and best weights, on its own va
   - copycat (position, rotation) and the best check;
   - the TAILS of the per-pair error (not in val_metrics.json): p99, p99.9 and max of the
     position error (mm) and the rotation error (deg), at step 1, step 16 and over all steps;
-  - --bound runs: the share of predicted changes above 0.9 c, and the max |change| (option C).
+  - --bound runs: the share of predicted changes above 0.9 c, and the max |change| (option C);
+  - NEW (A3b) group-minmax runs (actions in about (-1, 1)): max |â| and the share of outputs and
+    of targets with |a| > 0.95 (near the edges); "-" for zscore runs (no fixed range).
 Rotation per pair: quaternion runs -> quaternion_angle_deg (as chunk_metrics); --rot6d runs ->
 Gram-Schmidt angle (rotation_6d_angle_deg). Every run must have the same val pairs (checked).
 "ratio_standstill/step_XX" (Huber, option C) is NOT shown: not comparable across representations.
@@ -51,8 +53,8 @@ def per_pair_errors(run):
     model.load_weights(str(out / "best.weights.h5"))
     t = val["pair_index"]
     anchor_n = data.chunk_anchors(val, t)[0]
-    change = data.absolute_to_offsets(model.predict(xy(val, "skip-offset")[0], batch_size=4096,
-                                                    verbose=0), anchor_n, val["chunk_factor"])
+    pred_abs = model.predict(xy(val, "skip-offset")[0], batch_size=4096, verbose=0)
+    change = data.absolute_to_offsets(pred_abs, anchor_n, val["chunk_factor"])
     true = data.chunk_targets(val, t)
     scale = data.chunk_scale_per_dim(stats)
     anchor = data.unnormalise(anchor_n, stats, "action").astype(np.float64)[:, None, :]
@@ -68,6 +70,7 @@ def per_pair_errors(run):
     pos = [names.index(f"{prefix}.{c}") for c in "xyz"]
     mm = np.linalg.norm(p_raw[..., pos] - t_raw[..., pos], axis=-1) * POSITION_TO_MM
     return {"t": t, "mm": mm, "deg": deg, "change": change, "cfg": cfg, "prefix": prefix,
+            "abs": np.abs(pred_abs), "abs_true": np.abs(data.chunk_absolute_targets(val, t)),
             "m": json.loads((out / "val_metrics.json").read_text()),
             "base": json.loads((out / "chunk_baselines.json").read_text())}
 
@@ -103,6 +106,10 @@ def summarise(r):
         s["bound: share |change| > 0.9c"] = float(np.mean(np.abs(r["change"]) > 0.9 * c))
         s["bound: max |change|"] = float(np.abs(r["change"]).max())
     s["max |change| (option C)"] = float(np.abs(r["change"]).max())
+    if r["cfg"].get("norm", "zscore") == "group-minmax":   # NEW (A3b): near the edges of (-1, 1)
+        s["max |a_hat|"] = float(r["abs"].max())
+        s["share |a_hat| > 0.95"] = float(np.mean(r["abs"] > 0.95))
+        s["share |a| > 0.95 (targets)"] = float(np.mean(r["abs_true"] > 0.95))
     return s
 
 
