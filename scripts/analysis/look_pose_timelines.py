@@ -30,8 +30,18 @@ at its target frame t + s - 1:
 Prints the per-episode mean errors and, over all episodes, how often c1z is the 6D component
 that moves most on the largest per-frame rotations (the top 5 %).
 
+NEW (A3b): when every --runs entry is a group-minmax run (actions in about (-1, 1)), a third
+figure per episode (<split>_ep<NNN>_norm.png): one row per action dim, the absolute output at
+step 16 in normalised units, GT vs each run, the ±1 limits, and the frames where |GT a_n| > EDGE
+shaded (near the edge: does the tanh run lag or under-predict there?). Prints, per run and step
+(1, 16), on the near-edge elements vs the rest: mean |â - a| and the edge bias
+sign(a) (â - a) (< 0 = the output stays short of the edge, towards the centre).
+NEW (A3b) --inputs: one illustration figure (<split>_ep<NNN>_inputs.png, the first episode) of
+the normalised inputs s_n(t) and a_n(t) of the first --runs entry, one panel per normalisation
+group, with the ±1 band (for Michael).
+
   python -m scripts.analysis.look_pose_timelines [--run <run>] [--split val] [--episodes 2]
-      [--runs <run> <run> --labels bar A1]
+      [--runs <run> <run> --labels bar A1] [--inputs]
 """
 import argparse
 import json
@@ -122,6 +132,7 @@ def plot_episode(ep, split, pos, q, q_raw, window, prefix, path):
 
 # --- C: NEW (A1) predictions of trained runs on one episode ---
 PRED_STEPS = (1, 16)
+EDGE = 0.8           # NEW (A3b): |a_n| above this = near the edge of (-1, 1)
 SPIKE_TOP = 0.05     # the c1z check: the largest 5 % of per-frame rotations
 
 def run_predictions(run, ep, split):
@@ -160,6 +171,9 @@ def run_predictions(run, ep, split):
         prefix = names[d].rsplit(".", 2)[0]
     pos = [names.index(f"{prefix}.{c}") for c in "xyz"]
     return {"t": t, "pos_pred": raw_pred[..., pos] * POSITION_TO_MM,
+            # NEW (A3b): the absolute outputs and targets in normalised units, and the norm
+            "abs_pred": data.offsets_to_absolute(pred, anchor_n, sp["chunk_factor"]),
+            "abs_true": data.chunk_absolute_targets(sp, t), "norm": stats["norm"], "names": names,
             "pos_true": raw_true[..., pos] * POSITION_TO_MM,
             "R_pred": to_R(raw_pred), "R_true": to_R(raw_true)}
 
@@ -228,6 +242,87 @@ def plot_predictions(ep, split, preds, r6_gt, step_deg, window, path):
     fig.savefig(path, dpi=100)
     plt.close(fig)
 
+def plot_normalised(ep, split, preds, window, n_frames, path):
+    """NEW (A3b): step-16 absolute outputs in normalised units, one row per action dim, and the
+    near-edge statistics (printed). preds: group-minmax runs only (checked by the caller)."""
+    labels = list(preds)
+    first = preds[labels[0]]
+    t, names = first["t"], first["names"]
+    k = first["abs_true"].shape[1]
+    styles = ["--", ":", "-."]
+    fig, ax = plt.subplots(len(names), 1, figsize=(13, 1.6 * len(names) + 1), sharex=True)
+    x = t + k - 1
+    for d, a in enumerate(ax):
+        gt = first["abs_true"][:, k - 1, d]
+        a.fill_between(x, -1.05, 1.05, where=np.abs(gt) > EDGE, color="grey", alpha=0.25, lw=0,
+                       step="mid", label=f"|GT| > {EDGE}")
+        a.plot(x, gt, color="k", lw=1.3, label="GT")
+        for j, lab in enumerate(labels):
+            a.plot(x, preds[lab]["abs_pred"][:, k - 1, d], styles[j], color=f"C{j}", lw=1, label=lab)
+        for y in (-1, 1):
+            a.axhline(y, color="#555555", lw=0.8)
+        a.set_ylim(-1.08, 1.08)
+        a.set_ylabel(names[d].replace("kuka_pose.", ""), fontsize=8)
+    ax[0].legend(loc="upper right", ncol=len(labels) + 2, fontsize=7)
+    lo, hi = window
+    for a in ax:
+        a.axvspan(-0.5, lo - 0.5, color="grey", alpha=0.1, lw=0)
+        a.axvspan(hi + 0.5, n_frames - 0.5, color="grey", alpha=0.1, lw=0)
+    ax[-1].set_xlabel(f"frame (the target frame of the step-{k} prediction)")
+    fig.suptitle(f"{split} episode {ep}: absolute output a_n at step {k} (group-minmax units), "
+                 f"GT vs {', '.join(labels)}; ±1 limits, shaded = |GT| > {EDGE}")
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+    for s in PRED_STEPS:
+        a_true = first["abs_true"][:, s - 1]
+        edge = np.abs(a_true) > EDGE
+        line = f"  ep {ep} step {s:2d}: {edge.sum()} near-edge elements of {edge.size};"
+        for lab in labels:
+            err = preds[lab]["abs_pred"][:, s - 1] - a_true
+            bias = np.sign(a_true) * err
+            near = (f"|err| {np.abs(err[edge]).mean():.4f}, bias {bias[edge].mean():+.4f}"
+                    if edge.any() else "-")
+            line += f"  {lab}: near edge {near}; rest |err| {np.abs(err[~edge]).mean():.4f}"
+        print(line)
+
+def plot_inputs(ep, split, run, path):
+    """NEW (A3b): the normalised inputs s_n(t), a_n(t) of one episode, one panel per normalisation
+    group of the run's own stats, the ±1 band and the kept window (illustration)."""
+    out = OUTPUTS / run
+    cfg = json.loads((out / "config.json").read_text())
+    stats, root, rot6d = data.load_norm_stats(out / "norm_stats.json"), dataset_root(cfg), run_rot6d(cfg)
+    keep = run_keep_ranges(cfg, out)
+    sp = data.load_split(split, root=root, stats=stats, quat_ref=run_quat_ref(cfg, out),
+                         with_frames=False, episodes=[ep], rot6d=rot6d)
+    state_names, action_names = data.feature_names(root, rot6d)
+    panels = [("state", "states", state_names, g) for g in stats["observation.state"]["groups"]] + \
+             [("action", "actions", action_names, g) for g in stats["action"]["groups"]]
+    fig, ax = plt.subplots(len(panels), 1, figsize=(13, 2.4 * len(panels) + 1), sharex=True)
+    frames = np.arange(len(sp["states"]))
+    for a, (kind, col, names, dims) in zip(ax, panels):
+        a.axhspan(-1, 1, color="#2a78d6", alpha=0.06, lw=0)
+        for y in (-1, 1):
+            a.axhline(y, color="#555555", lw=0.8)
+        for d in dims:
+            a.plot(frames, sp[col][:, d], lw=1, label=names[d].replace("kuka_pose.", ""))
+        div = stats["observation.state" if kind == "state" else "action"]["divisor"][dims[0]]
+        a.set_ylim(-1.15, 1.15)
+        a.set_ylabel(f"{kind} (normalised)", fontsize=8)
+        a.set_title(f"{kind} group {names[dims[0]]} ({len(dims)} dims), one divisor {div:.4g}",
+                    fontsize=9)
+        a.legend(loc="upper right", ncol=min(len(dims), 7), fontsize=7)
+    lo, hi = data.kept_window(ep, len(frames), keep)
+    for a in ax:
+        a.axvspan(-0.5, lo - 0.5, color="grey", alpha=0.15, lw=0)
+        a.axvspan(hi + 0.5, len(frames) - 0.5, color="grey", alpha=0.15, lw=0)
+    ax[-1].set_xlabel("frame")
+    fig.suptitle(f"{split} episode {ep}: the actor's inputs under {stats['norm']} "
+                 f"(offset = each dim's mid-range, one divisor per group, x 1.1); grey = outside the keep range")
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
 def c1z_spikes(r6_list, step_list, windows):
     """Over the kept frames of every episode: on the largest SPIKE_TOP per-frame rotations,
     how often is c1z the 6D component with the largest |change|? And the correlation of
@@ -257,6 +352,8 @@ def main():
     p.add_argument("--runs", nargs="+", default=None,   # NEW (A1)
                    help="trained state-only chunk runs: their predictions, one figure per episode")
     p.add_argument("--labels", nargs="+", default=None, help="short names for --runs (legend)")
+    p.add_argument("--inputs", action="store_true",   # NEW (A3b)
+                   help="also the normalised-inputs illustration of the first episode (first --runs entry)")
     args = p.parse_args()
     labels = args.labels or args.runs
     if args.runs and len(labels) != len(args.runs):
@@ -289,6 +386,11 @@ def main():
             preds = {lab: run_predictions(run, ep, args.split) for lab, run in zip(labels, args.runs)}
             plot_predictions(ep, args.split, preds, r6, step_deg, window,
                              OUT / f"{args.split}_ep{ep:03d}_pred.png")
+            if all(r["norm"] == "group-minmax" for r in preds.values()):   # NEW (A3b)
+                plot_normalised(ep, args.split, preds, window, len(pos),
+                                OUT / f"{args.split}_ep{ep:03d}_norm.png")
+        if args.inputs and args.runs and ep == episodes[0]:   # NEW (A3b)
+            plot_inputs(ep, args.split, args.runs[0], OUT / f"{args.split}_ep{ep:03d}_inputs.png")
     if args.runs:
         c1z_spikes(r6_list, step_list, windows)
     print(f"figures -> {OUT}")
