@@ -350,16 +350,24 @@ def chunk_anchors(split, t):
     prev = np.where(same[:, None], split["actions"][np.maximum(t - 2, 0)], anchor)
     return anchor, prev
 
+def first_rows(split, keep_ranges):
+    """NEW (history steps): per row of the split, (first row of its episode, first KEPT row of
+    its episode), flat indices. Factored out of prev_in_window (same loop, same numbers)."""
+    ep = split["episode_index"]
+    episodes, starts, lengths = np.unique(ep, return_index=True, return_counts=True)
+    first_row = np.empty(len(ep), np.int64)
+    first_kept = np.empty(len(ep), np.int64)   # first kept row of each row's episode
+    for e, s, T in zip(episodes, starts, lengths):
+        first_row[s:s + T] = s
+        first_kept[s:s + T] = s + kept_window(int(e), int(T), keep_ranges)[0]
+    return first_row, first_kept
+
 def prev_in_window(split, keep_ranges):
     """For each pair t: is s(t-1) in the same episode AND inside its kept window? (Frames
     outside the window exist in the split, but the run never uses them.)
     Moved here from models/references.py (history inputs), unchanged."""
-    t, ep = split["pair_index"], split["episode_index"]
-    episodes, starts, lengths = np.unique(ep, return_index=True, return_counts=True)
-    first_kept = np.empty(len(ep), np.int64)   # first kept row of each row's episode
-    for e, s, T in zip(episodes, starts, lengths):
-        first_kept[s:s + T] = s + kept_window(int(e), int(T), keep_ranges)[0]
-    return t - 1 >= first_kept[t]
+    t = split["pair_index"]
+    return t - 1 >= first_rows(split, keep_ranges)[1][t]
 
 
 # --- D3: history inputs (--history): the last state change and the last command change ---
@@ -376,6 +384,26 @@ def history_changes(split, keep_ranges):
     ds = np.where(ok_s[:, None], s[t].astype(np.float64) - s[t - 1], 0.0)
     anchor, prev = chunk_anchors(split, t)            # prev = anchor where ok_a is False
     da = anchor.astype(np.float64) - prev             # so exactly 0 there
+    return np.concatenate([ds, da], axis=1), ok_s, ok_a
+
+# NEW (history steps, --history-steps K): lags j = 2..K, with the SAME rule as lag 1 at every
+# lag: Δs(t-j+1) = s(t-j+1) - s(t-j) only if both frames are in t's kept window (as
+# prev_in_window), Δa(t-j) = a(t-j) - a(t-j-1) only if both are in t's episode (as
+# prev2_in_episode); otherwise 0 ("unknown"). Lag 1 stays history_changes itself.
+def history_lag_changes(split, keep_ranges, lag):
+    """Per pair t: [Δs(t-lag+1), Δa(t-lag)], (P, state_dim + action_dim) float64, unscaled,
+    0 where a frame is missing; and the masks (ok_s, ok_a). lag = 1 gives history_changes."""
+    t, s, a = split["pair_index"], split["states"], split["actions"]
+    first_row, first_kept = first_rows(split, keep_ranges)
+    # the OLDER frame of each difference decides (the newer one is between it and t)
+    ok_s = t - lag >= first_kept[t]          # s(t-lag) inside t's kept window
+    ok_a = t - lag - 1 >= first_row[t]       # a(t-lag-1) inside t's episode
+    # masked pairs read row t (always valid, always t's own episode) and then get 0, so no
+    # other episode's row and no negative index is ever read
+    i_s = np.where(ok_s, t - lag + 1, t)     # newer state frame; older = i_s - 1
+    i_a = np.where(ok_a, t - lag, t)         # newer action frame; older = i_a - 1
+    ds = np.where(ok_s[:, None], s[i_s].astype(np.float64) - s[np.where(ok_s, i_s - 1, t)], 0.0)
+    da = np.where(ok_a[:, None], a[i_a].astype(np.float64) - a[np.where(ok_a, i_a - 1, t)], 0.0)
     return np.concatenate([ds, da], axis=1), ok_s, ok_a
 
 def compute_history_scale(episodes, root=ROOT, stats=None, quat_ref=None, chunk=None,
@@ -620,7 +648,7 @@ def cached_frames(split, episodes, camera=CAMERA, size=IMG_SIZE, root=ROOT, cach
 # --- F: many episodes (a whole split) ---
 def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episodes=None,
                use_cache=True, cache_dir=CACHE_DIR, quat_ref=None, with_frames=True, chunk=None,
-               keep_ranges=None, history=False, absolute=False, rot6d=False):
+               keep_ranges=None, history=False, absolute=False, rot6d=False, history_steps=1):
     """Load every episode of a split ("train" or "val") into flat arrays.
 
     Each frame is stored once (uint8). `pair_index` lists the positions t whose
@@ -641,6 +669,10 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
     `history=True` (D3): the split carries "history" (N, state_dim + action_dim) float32, the
     scaled h(t) at every pair row (needs stats["history_scale"]), for get_pairs, and
     "n_history_fallback" (pairs whose Δs / Δa fell back to 0).
+    NEW (history steps) `history_steps=K`: "history" is (N, K * (state_dim + action_dim)),
+    lag-major blocks [Δs(t), Δa(t-1)] | [Δs(t-1), Δa(t-2)] | ..., every block divided by the
+    same history scale; block 0 = the K = 1 array exactly. K > 1 adds
+    "n_history_fallback_per_lag" (K counts each for Δs and Δa).
     NEW (Phase 2) `absolute=True` (needs `chunk`): the split carries the marker "absolute", and
     get_pairs gives the full model the state-only R1-C inputs and target: anchor_input =
     a_n(t-1) and the absolute chunk a_n(t+i) (chunk_absolute_targets) instead of the offsets.
@@ -649,6 +681,8 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
     when rot6d is on (a script that forgets the flag for a 6D run stops here).
     """
     check_split(split)
+    if history_steps < 1 or (history_steps > 1 and not history):   # NEW (history steps)
+        raise ValueError(f"history_steps={history_steps} needs history=True and K >= 1")
     if absolute and chunk is None:
         raise ValueError("absolute=True needs chunk (the absolute chunk a_n(t..t+k-1))")
     action_names = feature_names(root, rot6d)[1]   # NEW (A1): raises if rot6d finds no quaternion
@@ -725,9 +759,21 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
     if history:   # NEW (history): h(t) / scale at the pair rows (other rows are never read)
         h, ok_s, ok_a = history_changes(out, keep_ranges)
         scale = np.asarray(stats["history_scale"]["scale"], np.float64)
-        out["history"] = np.zeros((N, len(scale)), np.float32)
-        out["history"][pair_index] = (h / scale).astype(np.float32)
+        D = len(scale)
+        out["history"] = np.zeros((N, history_steps * D), np.float32)
+        out["history"][pair_index, :D] = (h / scale).astype(np.float32)
         out["n_history_fallback"] = {"state": int((~ok_s).sum()), "action": int((~ok_a).sum())}
+        if history_steps > 1:   # NEW (history steps): lags 2..K, block by block, same scale
+            per_lag = {"state": [out["n_history_fallback"]["state"]],
+                       "action": [out["n_history_fallback"]["action"]]}
+            for lag in range(2, history_steps + 1):
+                h, ok_s, ok_a = history_lag_changes(out, keep_ranges, lag)
+                out["history"][pair_index, (lag - 1) * D:lag * D] = (h / scale).astype(np.float32)
+                per_lag["state"].append(int((~ok_s).sum()))
+                per_lag["action"].append(int((~ok_a).sum()))
+            out["n_history_fallback_per_lag"] = per_lag
+            print(f"{split}: history K = {history_steps}, fallback per lag: Δs {per_lag['state']}, "
+                  f"Δa {per_lag['action']}")
         print(f"{split}: history fallback (change = 0) on {out['n_history_fallback']['state']} "
               f"pairs for Δs, {out['n_history_fallback']['action']} for Δa, of {len(pair_index)}")
     return out
@@ -779,6 +825,6 @@ def get_pairs(data, idx):
     if data.get("absolute"):     # NEW (Phase 2): R1-C, a_n(t-1) in, the absolute chunk out
         inputs["anchor_input"] = chunk_anchors(data, t)[0]
         targets["action_output"] = chunk_absolute_targets(data, t)
-    if "history" in data:        # NEW (history): [Δs(t), Δa(t-1)] / scale
+    if "history" in data:        # NEW (history): [Δs(t), Δa(t-1)] (| older lags) / scale
         inputs["history_input"] = data["history"][t]
     return inputs, targets

@@ -88,6 +88,11 @@ def run_history(cfg):
     """History inputs on? Runs saved before --history: off."""
     return cfg.get("history", False)
 
+def run_history_steps(cfg):
+    """NEW (history steps): K one-step lags in the history input; runs saved before
+    --history-steps (and runs without --history): 1."""
+    return cfg.get("history_steps", 1)
+
 def run_absolute(cfg):
     """NEW (Phase 2): the actor head ("skip-offset" = R1-C); runs saved before the option: None."""
     return cfg.get("absolute")
@@ -165,7 +170,7 @@ def build_model(cfg, stats):
                                     state_layers=cfg.get("state_layers", 1),   # 1b; older runs: 1
                                     init_seed=cfg.get("seed", 0),   # 1b/1c: seeds of the extra layers
                                     wm_mixer_blocks=cfg.get("wm_mixer_blocks", 0),   # 1c; older runs: 0
-                                    history_dim=state_dim + action_dim if run_history(cfg) else 0,
+                                    history_dim=(state_dim + action_dim) * run_history_steps(cfg) if run_history(cfg) else 0,
                                     absolute=absolute, chunk_factor=F,   # NEW (Phase 2)
                                     actor_img=run_actor_img(cfg))        # NEW (M2)
     model.compile(optimizer=keras.optimizers.Adam(learning_rate=cfg["lr"]),

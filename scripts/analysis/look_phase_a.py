@@ -10,7 +10,14 @@ For each run (rebuilt from its own config, stats and best weights, on its own va
     position error (mm) and the rotation error (deg), at step 1, step 16 and over all steps;
   - --bound runs: the share of predicted changes above 0.9 c, and the max |change| (option C);
   - NEW (A3b) group-minmax runs (actions in about (-1, 1)): max |â| and the share of outputs and
-    of targets with |a| > 0.95 (near the edges); "-" for zscore runs (no fixed range).
+    of targets with |a| > 0.95 (near the edges); "-" for zscore runs (no fixed range);
+  - NEW (A5, --history-steps): step 8 too; the train/val gap at the best check (history.csv:
+    the train loss is the running mean over that check's batches); and the START/STOP
+    quadrants: past motion |pos a(t-1) - pos a(t-17)| (episode start: a(first row)) and future
+    motion |pos a(t+15) - pos a(t-1)| (the true step-16 move), both in mm, each split at its
+    median over the FIRST run's val pairs (the same masks for every run): still->still, START
+    (still->moving), STOP (moving->still), moving->moving; per quadrant the mean mm / deg (all
+    steps, step 16) and x stand-still (the model's mean error / stand-still's, same pairs).
 Rotation per pair: quaternion runs -> quaternion_angle_deg (as chunk_metrics); --rot6d runs ->
 Gram-Schmidt angle (rotation_6d_angle_deg). Every run must have the same val pairs (checked).
 "ratio_standstill/step_XX" (Huber, option C) is NOT shown: not comparable across representations.
@@ -26,11 +33,15 @@ import numpy as np
 
 from models import data, metrics
 from models.metrics import POSITION_TO_MM, quaternion_angle_deg, rotation_6d_angle_deg
-from models.run_config import OUTPUTS, dataset_root, run_keep_ranges, run_quat_ref, run_rot6d
+from models.run_config import (OUTPUTS, dataset_root, run_history_steps, run_keep_ranges,
+                               run_quat_ref, run_rot6d)
 
 OUT = OUTPUTS / "analysis" / "phase_a"
 REL_TOL = 1e-3   # saved vs recomputed means: CPU vs A100 (TF32) differences, as look_absolute_actor
-STEPS = (1, 16)
+STEPS = (1, 8, 16)   # NEW (A5): + step 8
+PAST = 16            # NEW (A5): past motion over a(t-17) .. a(t-1), as the 16-step future
+QUADRANTS = (("still>still", False, False), ("START", False, True),
+             ("STOP", True, False), ("moving>moving", True, True))   # (name, past, future moving)
 QS = (99, 99.9, 100)
 
 
@@ -48,7 +59,8 @@ def per_pair_errors(run):
                           with_frames=False, episodes=None if cfg.get("max_episodes") is None
                           else data.get_split_episodes("val", root)[:cfg["max_episodes"]],
                           chunk=cfg["chunk"], keep_ranges=run_keep_ranges(cfg, out),
-                          history=cfg.get("history", False), rot6d=rot6d)
+                          history=cfg.get("history", False), rot6d=rot6d,
+                          history_steps=run_history_steps(cfg))   # NEW (A5)
     model = build_from_config(cfg, *data.feature_dims(root, rot6d), chunk_factor=val["chunk_factor"])
     model.load_weights(str(out / "best.weights.h5"))
     t = val["pair_index"]
@@ -63,20 +75,44 @@ def per_pair_errors(run):
     if rot6d:
         d = data.rot6d_starts(names)[0]
         deg = rotation_6d_angle_deg(p_raw[..., d:d + 6], t_raw[..., d:d + 6])
+        deg_ss = rotation_6d_angle_deg(np.broadcast_to(anchor, t_raw.shape)[..., d:d + 6],
+                                       t_raw[..., d:d + 6])   # NEW (A5): stand-still per pair
     else:
         d = data.quaternion_starts(names)[0]
         deg = quaternion_angle_deg(p_raw[..., d:d + 4], t_raw[..., d:d + 4])
+        deg_ss = quaternion_angle_deg(np.broadcast_to(anchor, t_raw.shape)[..., d:d + 4],
+                                      t_raw[..., d:d + 4])
     prefix = names[d].rsplit(".", 2)[0]
     pos = [names.index(f"{prefix}.{c}") for c in "xyz"]
     mm = np.linalg.norm(p_raw[..., pos] - t_raw[..., pos], axis=-1) * POSITION_TO_MM
-    return {"t": t, "mm": mm, "deg": deg, "change": change, "cfg": cfg, "prefix": prefix,
+    # NEW (A5): stand-still per pair (error = the true move), and the past / future motion
+    mm_ss = np.linalg.norm(anchor[..., pos] - t_raw[..., pos], axis=-1) * POSITION_TO_MM
+    first_row = data.first_rows(val, None)[0][t]
+    past = data.unnormalise(val["actions"][np.maximum(t - 1 - PAST, first_row)], stats,
+                            "action").astype(np.float64)
+    past_mm = np.linalg.norm(anchor[:, 0, pos] - past[:, pos], axis=-1) * POSITION_TO_MM
+    return {"t": t, "mm": mm, "deg": deg, "mm_ss": mm_ss, "deg_ss": deg_ss,
+            "past_mm": past_mm, "future_mm": mm_ss[:, -1],
+            "change": change, "cfg": cfg, "prefix": prefix, "run": run,
             "abs": np.abs(pred_abs), "abs_true": np.abs(data.chunk_absolute_targets(val, t)),
             "m": json.loads((out / "val_metrics.json").read_text()),
             "base": json.loads((out / "chunk_baselines.json").read_text())}
 
 
 # --- B: the numbers of one run ---
-def summarise(r):
+def train_val_gap(run, best):
+    """NEW (A5): (train loss, val loss) of the actor at the best check, from history.csv."""
+    import csv
+    with open(OUTPUTS / run / "history.csv") as f:
+        row = list(csv.DictReader(f))[best - 1]   # best_epoch counts checks from 1
+    return float(row["action_output_loss"]), float(row["val_action_output_loss"])
+
+def quadrant_masks(r):
+    """NEW (A5): {name: mask} from one run's past / future motion, split at their medians."""
+    past, fut = r["past_mm"] > np.median(r["past_mm"]), r["future_mm"] > np.median(r["future_mm"])
+    return {name: (past == p) & (fut == f) for name, p, f in QUADRANTS}
+
+def summarise(r, quadrants=None):
     m, base, p = dict(r["m"]), r["base"], r["prefix"]
     m.update(metrics.standstill_ratio_physical(m, base["standstill"]))
     s = {}
@@ -99,6 +135,16 @@ def summarise(r):
         s[f"check rel diff {unit}"] = float(rel)
     s["copycat pos"] = m[f"copycat/{p}_motion_ratio/mean"]
     s["copycat rot"] = m[f"copycat/{p}.ori_motion_ratio/mean"]
+    tr, va = train_val_gap(r["run"], r["cfg"]["best_epoch"])   # NEW (A5)
+    s["train loss @best"], s["val loss @best"], s["val / train"] = tr, va, va / tr
+    for name, q in (quadrants or {}).items():   # NEW (A5): START / STOP quadrants
+        s[f"[{name}] pairs"] = int(q.sum())
+        for unit in ("mm", "deg"):
+            e, ss = r[unit][q], r[f"{unit}_ss"][q]
+            s[f"[{name}] {unit} mean"] = float(e.mean())
+            s[f"[{name}] {unit} step 16"] = float(e[:, -1].mean())
+            s[f"[{name}] x ss {unit} mean"] = float(e.mean() / ss.mean())
+            s[f"[{name}] x ss {unit} step 16"] = float(e[:, -1].mean() / ss[:, -1].mean())
     s["best check"] = r["cfg"]["best_epoch"]
     s["best epochs"] = r["cfg"].get("best_epoch_equiv")
     c = r["cfg"].get("bound")
@@ -125,13 +171,17 @@ def main():
     first = results[labels[0]]["t"]
     if any(not np.array_equal(r["t"], first) for r in results.values()):
         raise SystemExit("the runs have different val pairs")
-    table = {lab: summarise(r) for lab, r in results.items()}
+    quadrants = quadrant_masks(results[labels[0]])   # NEW (A5): the first run's masks for all
+    r0 = results[labels[0]]
+    print(f"quadrant thresholds (val medians): past {np.median(r0['past_mm']):.3f} mm, "
+          f"future (step-16 move) {np.median(r0['future_mm']):.3f} mm")
+    table = {lab: summarise(r, quadrants) for lab, r in results.items()}
     rows = list(dict.fromkeys(k for col in table.values() for k in col))
     print(f"{len(first)} val pairs (the same for every run)\n")
-    print(f"{'':32s}" + "".join(f"{lab:>12s}" for lab in labels))
+    print(f"{'':36s}" + "".join(f"{lab:>12s}" for lab in labels))
     for row in rows:
         vals = [table[lab].get(row) for lab in labels]
-        print(f"{row:32s}" + "".join(f"{v:12.4f}" if isinstance(v, float) else
+        print(f"{row:36s}" + "".join(f"{v:12.4f}" if isinstance(v, float) else
                                      f"{v if v is not None else '-':>12}" for v in vals))
     OUT.mkdir(parents=True, exist_ok=True)
     path = OUT / f"{'_'.join(labels)}.json"

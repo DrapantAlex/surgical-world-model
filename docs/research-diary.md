@@ -2022,3 +2022,48 @@ Table: `look_phase_a.py --runs <bar> <A1> <A3> --labels bar A1 A3` (each run reb
 - Targets a_n(t+i) outside (−1, 1): **0 %** on train and val (max |a| 0.909 train, 0.882 val); above 0.95: 0 % on both. So outputs above 0.95 would be overshoot, not fit.
 - State-only smoke (N1's flags + `--tanh-output`): exit 0, 45,968 parameters (= N1), untrained = a_n(t−1) within 1.8·10⁻⁷ on 573 val pairs, max |â| 0.68. `--tanh-output` with zscore, and with `--bound`, is refused. `train.py` full-option smoke: exit 0. `look_phase_a.py` reads the A3b smoke run (rel diff 0).
 - `check_eval_unchanged compare pre-refactor` (flag off): **UNCHANGED** (E7 39, E8 51, 1c 51 keys; 0 differences).
+
+
+## 2026-12-10
+
+### Phase A5: longer motion history, K = 4, 8, 16 (plan, decided 2026-12-10)
+
+**Runs** = N1 (the base: R1-C + L1 + `--rot6d` + `--norm group-minmax` + `--history`, seed 0) + `--history-steps K` for K = 4, 8, 16, nothing else changed.
+
+**My five lines** (written before the runs)
+
+| | |
+|---|---|
+| Question | Does a longer motion history (K = 4, 8, 16) improve the state-only actor? |
+| Hypothesis | The trend (speeding up / slowing down) helps predict the start and stop of motions, and averages the jitter. |
+| Prediction | Step 1 ≈ unchanged; lower mm and ° at steps 8–16, mostly in the approach/retreat. |
+| Surprise | Worse or equal (copycat: the model repeats its last motion; or one step already holds all the useful information). |
+| Change | `--history-steps K` only (vs N1, same seed 0). |
+
+**What the input is.** The history becomes the K most recent one-step changes, lag by lag: [Δs(t), Δa(t−1)] | [Δs(t−1), Δa(t−2)] | … | [Δs(t−K+1), Δa(t−K)]. That is 17K numbers with `--rot6d`. Every block is divided by the **same** history scale as today (the per-dim std of the real lag-1 changes over the train pairs), so there are no new statistics. The first block is exactly today's h(t). The actor is unchanged apart from a wider input: Dense 256 ReLU → zero-init Dense 16×9 → ÷F → + a(t−1). Parameters: 45,968 + 256·17·(K − 1), i.e. 59,024 / 76,432 / 111,248.
+
+**The boundary rule (today's K = 1 rule, at every lag).**
+- Δs(t−j+1) = s(t−j+1) − s(t−j) is used only when both frames are inside t's **keep window**. This is the rule of the constant-velocity state line (`prev_in_window`).
+- Δa(t−j) = a(t−j) − a(t−j−1) is used only when both frames are inside t's **episode** (`prev2_in_episode`), so it may read real frames before the keep window.
+- Otherwise the change is 0, meaning "unknown". These zeros are not in the history scale, which comes from the real lag-1 changes only. A history never reads another episode's rows.
+- So Δs and Δa stop at different places. In chunk runs, pairs start at t = lo + 1, so lag 1 never falls back for Δs (N1: 0 Δs, 305 Δa train fallbacks). At depth, the first pairs after the window start get Δs zeros while their Δa lags are real (on 2 episodes: 2 more Δs zeros and 1 more Δa zero per lag).
+
+**Known confound.** For K > 1 the first Dense kernel has a different shape, so the seed-0 initialisation is not N1's. "Same seed" does not mean the same initial weights.
+
+**Evaluation:** `look_phase_a.py` N1 / K4 / K8 / K16 on the same 17,692 val pairs:
+- mm and degrees (mean, steps 1, 8, 16), × stand-still in mm and degrees, the p99 tails, copycat (position, rotation), the best check and the train/val gap;
+- **START/STOP quadrants:** past motion |pos a(t−1) − pos a(t−17)| vs future motion (the true step-16 move), each split at its val median (3.03 mm both), giving still→still 7,288, START 1,558, STOP 1,558 and moving→moving 7,288 pairs.
+- N1's quadrant numbers already show where the hypothesis has room. At STOP and still→still, N1 is no better than stand-still at step 16 (× ss mm 1.02 and 1.03). At START it is clearly better (0.67), and at moving→moving 0.50. If the hypothesis holds, the STOP ratio at step 16 should fall the most.
+
+**Checks before the runs** [M]:
+- K = 1 unchanged, verified three ways:
+  - the new code gives N1's train/val history arrays and its CPU val predictions bit for bit (dumped before the change);
+  - `check_eval_unchanged compare pre-refactor`: **UNCHANGED** (E7 39, E8 51, 1c 51 keys; 0 differences);
+  - N1 re-evaluated with the new code on a GPU (as it was evaluated): all **72/72** keys of `val_metrics.json` exactly equal. On CPU the largest difference is 1.5·10⁻⁴ relative (TF32 vs float32).
+- `check_history_steps.py` (first 2 train + 2 val episodes, with N1's keep ranges and without any; K = 4 and 16), all OK:
+  - every lag = a hand-written per-pair loop bit for bit;
+  - block 0 = the K = 1 array;
+  - other episodes set to NaN change nothing;
+  - Δa lags read 136 real pre-window frames at K = 16.
+- State-only smoke (N1's flags + `--history-steps 4`): exit 0, history_input (P, 68), **59,024** parameters (as predicted), untrained = a_n(t−1) exactly on all 573 val pairs. `train.py` full-option smoke: exit 0.
+- Memory of the history array (full split, float32): K = 16 → 189 MB train + 22 MB val (K = 4: 47 + 5.5 MB; K = 8: 95 + 11 MB).

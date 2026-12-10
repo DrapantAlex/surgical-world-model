@@ -72,7 +72,7 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
                            history_dim=0, absolute=None, chunk_factor=None, bound=None,
                            tanh_output=False):
     # NEW (B): action_chunk = k -> k offsets from a(t-1), shape (k, action_dim), as swm.py (E8);
-    #   history_dim = len(h(t)) = state_dim + action_dim -> one more Input, appended LAST to
+    #   history_dim = len(h(t)) = K * (state_dim + action_dim) -> one more Input, appended LAST to
     #   the actor's concat (the order of swm.py). 0 / None: the old E2 graph, unchanged.
     # NEW (absolute): a_n(t-1) is one more Input ("anchor_input"), in the concat after the state
     #   and before h(t), for both options (so R1 and R2 differ ONLY in the skip below):
@@ -144,7 +144,8 @@ def build_from_config(cfg, state_dim, action_dim, chunk_factor=None):
     chunk_factor: data.chunk_factor of the run's own stats; used only by "skip-offset"."""
     return build_state_only_actor(
         state_dim, action_dim, cfg.get("hidden", HIDDEN), action_chunk=cfg.get("chunk"),
-        history_dim=state_dim + action_dim if cfg.get("history", False) else 0,
+        # NEW (history steps): K lags of [Δs, Δa]; runs saved before the option: K = 1
+        history_dim=(state_dim + action_dim) * cfg.get("history_steps", 1) if cfg.get("history", False) else 0,
         absolute=cfg.get("absolute"), chunk_factor=chunk_factor,
         bound=cfg.get("bound"),   # NEW (A3): runs saved before the option: None (unbounded)
         tanh_output=cfg.get("tanh_output", False))   # NEW (A3b): older runs: off (R1-C's Add)

@@ -48,7 +48,7 @@ from models.references import (constvel_huber, constvel_state_mse_per_dim, copy_
 from models.run_config import (LOSS_WEIGHTS, LOSSES, OUTPUTS, build_model, check_schedule,
                                dataset_root, delta_factor, episodes_for, freeze_label,
                                git_commit, loss_weights, metric_name, prepare_stats,
-                               run_absolute, run_history, run_keep_ranges, run_loss,
+                               run_absolute, run_history, run_history_steps, run_keep_ranges, run_loss,
                                run_norm, run_quat_ref, save_json)
 from models.simple_world_model.swm import WM_MIXER_KERNEL
 
@@ -405,7 +405,8 @@ def eval_only(args):
                           episodes=episodes_for("val", cfg["max_episodes"], root),
                           chunk=cfg.get("chunk"),   # runs before E8: no "chunk" key
                           keep_ranges=keep_ranges, history=run_history(cfg),
-                          absolute=bool(run_absolute(cfg)))   # NEW (Phase 2); older runs: off
+                          absolute=bool(run_absolute(cfg)),   # NEW (Phase 2); older runs: off
+                          history_steps=run_history_steps(cfg))   # NEW (history steps); older: 1
     model = build_model(cfg, stats)
     model.load_weights(str(out / "best.weights.h5"))
     val_metrics = evaluate(model, val, stats, cfg["batch_size"], root, delta_factor(cfg, stats),

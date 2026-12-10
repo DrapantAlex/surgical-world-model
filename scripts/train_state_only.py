@@ -90,6 +90,10 @@ def parse_args():
     p.add_argument("--history", action="store_true",
                    help="history input: h(t) = [Δs(t), Δa(t-1)] / train std (scale saved in "
                         "norm_stats.json); 0 where the earlier row is missing")
+    p.add_argument("--history-steps", type=int, default=1,   # NEW (history steps)
+                   help="K: the history holds the K most recent one-step changes, lag by lag, "
+                        "[Δs(t), Δa(t-1)] | ... | [Δs(t-K+1), Δa(t-K)], each / the same history "
+                        "scale (lag 1's rule at every lag); needs --history; default 1 (as before)")
     p.add_argument("--keep-ranges", default=None,
                    help="CSV episode, first_visible, last_visible: use only those frames for "
                         "pairs and statistics (copied into the run folder, with its hash)")
@@ -120,6 +124,8 @@ def parse_args():
     args = p.parse_args()
     if args.val_every is not None and args.val_every <= 0:
         p.error("--val-every must be a positive number of batches")
+    if args.history_steps < 1 or (args.history_steps > 1 and not args.history):   # NEW (history steps)
+        p.error("--history-steps K needs --history and K >= 1")
     if args.absolute and not args.chunk:   # NEW (absolute)
         p.error("--absolute needs --chunk")
     if args.rot6d and not args.chunk:   # NEW (A1): the old E2 path measures quaternions itself
@@ -154,7 +160,7 @@ def xy(split, absolute=None):
     if absolute:   # NEW (absolute): a_n(t-1), the chunk's anchor
         x["anchor_input"] = data.chunk_anchors(split, t)[0]
     if "history" in split:
-        x["history_input"] = split["history"][t]                # [Δs(t), Δa(t-1)] / scale
+        x["history_input"] = split["history"][t]                # [Δs(t), Δa(t-1)] (| older lags) / scale
     if absolute:   # NEW (absolute): a_n(t+i), z-scored
         y = data.chunk_absolute_targets(split, t)
     else:
@@ -181,7 +187,8 @@ def prepare_data(args, out):
     splits = {s: data.load_split(s, root=root, stats=stats, quat_ref=quat_ref, with_frames=False,
                                  episodes=episodes_for(s, args.max_episodes, root),
                                  chunk=args.chunk, keep_ranges=keep_ranges, history=args.history,
-                                 rot6d=args.rot6d)   # NEW (A1)
+                                 rot6d=args.rot6d,   # NEW (A1)
+                                 history_steps=args.history_steps)   # NEW (history steps)
               for s in ("train", "val")}
     reference_logs = {}
     loss = LOSSES[args.loss][0]()   # NEW (experiment 3): the lines in the run's own loss
@@ -216,7 +223,8 @@ def main():
     state_dim, action_dim = data.feature_dims(root, args.rot6d)   # NEW (A1): 9 with 6D
     F = train_split.get("chunk_factor")   # E8 / NEW (absolute, R1-C): None without --chunk
     model = build_state_only_actor(state_dim, action_dim, args.hidden, action_chunk=args.chunk,
-                                   history_dim=state_dim + action_dim if args.history else 0,
+                                   history_dim=(state_dim + action_dim) * args.history_steps
+                                   if args.history else 0,   # NEW (history steps): x K
                                    absolute=args.absolute, chunk_factor=F,   # NEW (absolute)
                                    bound=args.bound,                         # NEW (A3)
                                    tanh_output=args.tanh_output)             # NEW (A3b)
@@ -274,6 +282,9 @@ def main():
         n_val_pairs_untrimmed=int(val["n_pairs_untrimmed"]),
         n_train_history_fallback=train_split.get("n_history_fallback"),
         n_val_history_fallback=val.get("n_history_fallback"),
+        # NEW (history steps): per lag 1..K; None when K = 1 (no new key's content then)
+        n_train_history_fallback_per_lag=train_split.get("n_history_fallback_per_lag"),
+        n_val_history_fallback_per_lag=val.get("n_history_fallback_per_lag"),
         keep_ranges_sha256=keep_hash,
         train_skipped_episodes=train_split["skipped_episodes"],
         val_skipped_episodes=val["skipped_episodes"],
@@ -385,6 +396,7 @@ def main():
                                 "encoder": "state_only",
                                 "canonical_quaternion": args.canonical_quaternion,
                                 "seed": args.seed, "chunk": args.chunk, "history": args.history,
+                                "history_steps": args.history_steps,   # NEW (history steps)
                                 "absolute": args.absolute,   # NEW (absolute)
                                 "loss": args.loss,           # NEW (experiment 3)
                                 "rot6d": args.rot6d,         # NEW (A1)
