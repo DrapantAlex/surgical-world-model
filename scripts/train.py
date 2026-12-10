@@ -49,7 +49,7 @@ from models.run_config import (LOSS_WEIGHTS, LOSSES, OUTPUTS, build_model, check
                                dataset_root, delta_factor, episodes_for, freeze_label,
                                git_commit, loss_weights, metric_name, prepare_stats,
                                run_absolute, run_history, run_history_steps, run_keep_ranges, run_loss,
-                               run_norm, run_quat_ref, save_json)
+                               run_norm, run_quat_ref, run_rot6d, save_json)
 from models.simple_world_model.swm import WM_MIXER_KERNEL
 
 # --- 0: fixed choices (deliberately not command-line options) ---
@@ -105,6 +105,14 @@ def parse_args():
     p.add_argument("--history", action="store_true",
                    help="history inputs: h(t) = [Δs(t), Δa(t-1)] / train std, to the actor and "
                         "the WM (scale saved in norm_stats.json); 0 where the earlier row is missing")
+    p.add_argument("--history-steps", type=int, default=1,                # NEW (B1)
+                   help="K: the history holds the K most recent one-step changes, lag by lag "
+                        "(data.load_split history_steps; state-only A5); needs --history; "
+                        "default 1 (as before)")
+    p.add_argument("--rot6d", action="store_true",                        # NEW (B1)
+                   help="action orientation as 6D (first two columns of R) instead of the "
+                        "quaternion, for the anchor, history, target, WM action input and "
+                        "statistics (state-only A1); needs --chunk")
     p.add_argument("--absolute", choices=["skip-offset"], default=None,   # NEW (Phase 2)
                    help="needs --chunk: the state-only R1-C actor head, a(t-1) as an actor input, "
                         "output = a(t-1) + zero-initialised change ÷ F (absolute chunk), trained "
@@ -150,6 +158,10 @@ def parse_args():
         p.error("--wm-mixer-blocks must be >= 0")
     if args.absolute and not args.chunk:   # NEW (Phase 2)
         p.error("--absolute needs --chunk")
+    if args.history_steps < 1 or (args.history_steps > 1 and not args.history):   # NEW (B1)
+        p.error("--history-steps K needs --history and K >= 1")
+    if args.rot6d and not args.chunk:   # NEW (B1): as train_state_only.py (A1)
+        p.error("--rot6d needs --chunk (A1 is defined on the chunk actor)")
     if args.actor_img != "flat" and args.encoder != "simple_cnn":   # NEW (M2)
         p.error("--actor-img avg needs the spatial map of simple_cnn (backbones are already pooled)")
     if args.state_skip and args.state_delta:
@@ -195,15 +207,18 @@ def train(args):
     root = Path(args.dataset_root)
     stats, quat_ref, keep_ranges, keep_hash = prepare_stats(
         root, out, args.canonical_quaternion, args.keep_ranges, args.chunk, args.history,
-        args.state_delta, norm=args.norm)   # keep ranges checked in parse_args; NEW (N1) norm
+        args.state_delta, rot6d=args.rot6d,   # NEW (B1)
+        norm=args.norm)   # keep ranges checked in parse_args; NEW (N1) norm
     train_split = data.load_split("train", root=root, stats=stats, quat_ref=quat_ref,
                                   episodes=episodes_for("train", args.max_episodes, root),
                                   chunk=args.chunk, keep_ranges=keep_ranges, history=args.history,
-                                  absolute=bool(args.absolute))   # NEW (Phase 2)
+                                  absolute=bool(args.absolute),   # NEW (Phase 2)
+                                  rot6d=args.rot6d, history_steps=args.history_steps)   # NEW (B1)
     val = data.load_split("val", root=root, stats=stats, quat_ref=quat_ref,
                           episodes=episodes_for("val", args.max_episodes, root), chunk=args.chunk,
                           keep_ranges=keep_ranges, history=args.history,
-                          absolute=bool(args.absolute))
+                          absolute=bool(args.absolute),
+                          rot6d=args.rot6d, history_steps=args.history_steps)   # NEW (B1)
 
     # evaluation schedule: one Keras "epoch" = one check (run_config.check_schedule; shuffle
     # order: see below)
@@ -296,7 +311,8 @@ def train(args):
         val_episodes=np.unique(val["episode_index"]).tolist(),
         train_skipped_episodes=train_split["skipped_episodes"],
         val_skipped_episodes=val["skipped_episodes"],
-        state_dim=data.feature_dims(root)[0], action_dim=data.feature_dims(root)[1],
+        state_dim=data.feature_dims(root, args.rot6d)[0],   # NEW (B1): 9 action dims with 6D
+        action_dim=data.feature_dims(root, args.rot6d)[1],
         tensorflow=tf.__version__, keras=getattr(keras, "__version__", "unknown"),
         git_commit=git_commit(), started=datetime.now().isoformat(timespec="seconds"))
     save_json(cfg, out / "config.json")
@@ -329,8 +345,9 @@ def train(args):
 
     # --- D: evaluate the BEST weights with the same metrics as the baselines ---
     model.load_weights(str(out / "best.weights.h5"))
-    val_metrics = evaluate(model, val, stats, args.batch_size, root, factor, keep_ranges, glitch_thr)
-    chunk_base = chunk_baseline_metrics(val, stats, root) if args.chunk else None
+    val_metrics = evaluate(model, val, stats, args.batch_size, root, factor, keep_ranges, glitch_thr,
+                           rot6d=args.rot6d)   # NEW (B1)
+    chunk_base = chunk_baseline_metrics(val, stats, root, args.rot6d) if args.chunk else None
     if chunk_base is not None:
         save_json(chunk_base, out / "chunk_baselines.json")
     if args.absolute:   # NEW (Phase 2): x stand-still per step (copycat/...: in evaluate)
@@ -370,6 +387,8 @@ def train(args):
                                 "norm": args.norm,                              # NEW (N1)
                                 "augment": args.augment,                        # NEW (Phase 3)
                                 "actor_img": args.actor_img,                    # NEW (M2)
+                                "rot6d": args.rot6d,                            # NEW (B1)
+                                "history_steps": args.history_steps,            # NEW (B1)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"],
                                 "best_epoch": cfg["best_epoch"],
@@ -395,7 +414,7 @@ def eval_only(args):
     train_tables = data.load_split("train", root=root, stats=stats, quat_ref=quat_ref,
                                    episodes=episodes_for("train", cfg["max_episodes"], root),
                                    chunk=cfg.get("chunk"), keep_ranges=keep_ranges,
-                                   with_frames=False)
+                                   with_frames=False, rot6d=run_rot6d(cfg))   # NEW (B1)
     glitch_thr = glitch_thresholds(train_tables)
     if args.eval_keep_ranges:   # other pairs, same weights and statistics (nothing recomputed)
         keep_ranges = data.load_keep_ranges(args.eval_keep_ranges)
@@ -406,12 +425,14 @@ def eval_only(args):
                           chunk=cfg.get("chunk"),   # runs before E8: no "chunk" key
                           keep_ranges=keep_ranges, history=run_history(cfg),
                           absolute=bool(run_absolute(cfg)),   # NEW (Phase 2); older runs: off
-                          history_steps=run_history_steps(cfg))   # NEW (history steps); older: 1
+                          history_steps=run_history_steps(cfg),   # NEW (history steps); older: 1
+                          rot6d=run_rot6d(cfg))                   # NEW (B1); older runs: off
     model = build_model(cfg, stats)
     model.load_weights(str(out / "best.weights.h5"))
     val_metrics = evaluate(model, val, stats, cfg["batch_size"], root, delta_factor(cfg, stats),
-                           keep_ranges, glitch_thr)
-    chunk_base = chunk_baseline_metrics(val, stats, root) if cfg.get("chunk") else None
+                           keep_ranges, glitch_thr, rot6d=run_rot6d(cfg))   # NEW (B1)
+    chunk_base = (chunk_baseline_metrics(val, stats, root, run_rot6d(cfg)) if cfg.get("chunk")
+                  else None)
     if run_absolute(cfg):   # NEW (Phase 2): as in train()
         val_metrics.update(metrics.standstill_ratio(val_metrics, chunk_base["standstill"]))
     model_mse, copy_mse = val_metrics["next_state_mse"], val_metrics["next_state_mse_copy"]

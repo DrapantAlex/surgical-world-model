@@ -19,8 +19,9 @@ import tensorflow as tf
 from tensorflow import keras
 
 from models import data
+from models.metrics import group_name
 from models.simple_world_model.swm import build_actor_world_model
-from models.state_only import offset_loss
+from models.state_only import offset_group_loss, offset_loss
 
 # --- A: fixed choices needed to rebuild a run ---
 # the action weight is fixed; the two world-model weights are only the DEFAULTS of
@@ -182,12 +183,26 @@ def build_model(cfg, stats):
                   # logs the LOSS as an unweighted mean of batch means, see standstill_huber;
                   # metrics are averaged per sample) and the per-dimension state error
                   metrics={"action_output":
-                           [keras.metrics.MeanMetricWrapper(action_huber, name="huber")],
+                           [keras.metrics.MeanMetricWrapper(action_huber, name="huber")]
+                           + group_loss_metrics(cfg, stats, F, loss_fn),   # NEW (B1)
                            "next_state_output":
                            state_dim_metrics(data.feature_names(dataset_root(cfg))[0]),
                            "next_image_output":
                            [keras.metrics.MeanMetricWrapper(keras.losses.mse, name="mse")]})
     return model
+
+
+def group_loss_metrics(cfg, stats, F, loss_fn):
+    """NEW (B1): as train_state_only.group_loss_metrics (A4), for skip-offset runs: the run's
+    loss on each action group's dims, metrics only (no gradient, not in evaluate()); in
+    history.csv as action_output_loss_<group> (e.g. ..._kuka_pose = L_pos, ..._kuka_pose_ori =
+    L_rot). Σ (d_g / D) L_g = the action loss. Other runs: none (older runs: unchanged)."""
+    if run_absolute(cfg) != "skip-offset":
+        return []
+    names = data.feature_names(dataset_root(cfg), run_rot6d(cfg))[1]
+    return [keras.metrics.MeanMetricWrapper(offset_group_loss(F, dims, loss_fn),
+                                            name="loss_" + group_name(names, dims).replace(".", "_"))
+            for dims in stats["action_chunk"]["groups"]]
 
 
 # --- D: writing a run's records ---

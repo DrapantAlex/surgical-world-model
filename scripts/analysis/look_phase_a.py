@@ -1,4 +1,5 @@
-"""Phase A: one comparison table for state-only chunk runs (the A1 rule: mm and degree keys only).
+"""Phase A: one comparison table for R1-C chunk runs (the A1 rule: mm and degree keys only):
+state-only runs and NEW (B1) train.py (image) runs, measured by the same code.
 
 For each run (rebuilt from its own config, stats and best weights, on its own val pairs):
   - means from val_metrics.json, checked against a recomputation from the predictions (the
@@ -20,7 +21,13 @@ For each run (rebuilt from its own config, stats and best weights, on its own va
     steps, step 16) and x stand-still (the model's mean error / stand-still's, same pairs);
   - NEW (A4, --split-paths): split runs rebuilt with their groups; the final per-group loss
     (the run's own loss, option C: L_pos, L_rot, and the full action loss) on the FULL train and
-    val pairs, recomputed from the best weights (also for runs trained before the metrics).
+    val pairs, recomputed from the best weights (also for runs trained before the metrics);
+  - NEW (B1) train.py runs (no model_type): frames from the cache, absolute=True,
+    run_config.build_model; val predicted with evaluate()'s exact loop and the run's batch size
+    (state-only: train_state_only.py's batch 1024), and every saved chunk/* and copycat/* key
+    recomputed and compared (exit 1 above REL_TOL; the count of exactly equal keys is shown).
+    L_rot of a quaternion run is in quaternion option-C units: not comparable with --rot6d runs
+    (L_pos is: position is the same in both, and option C does not depend on the norm).
 Rotation per pair: quaternion runs -> quaternion_angle_deg (as chunk_metrics); --rot6d runs ->
 Gram-Schmidt angle (rotation_6d_angle_deg). Every run must have the same val pairs (checked).
 "ratio_standstill/step_XX" (Huber, option C) is NOT shown: not comparable across representations.
@@ -49,56 +56,95 @@ QS = (99, 99.9, 100)
 
 
 # --- A: one run's per-pair errors on its val pairs ---
-def group_losses(model, split, F, groups, names, loss):
+def group_losses(y_pred, split, F, groups, names, loss):
     """NEW (A4): {group name: the run's loss on that group's dims, option C} + "all", over every
     pair of the split (best weights). sum_g (d_g / D) * L_g = "all"."""
     from models.state_only import offset_group_loss, offset_loss
-    from scripts.train_state_only import xy
     from models.run_config import LOSSES
     base = LOSSES[loss][1]
     y_true = data.chunk_absolute_targets(split, split["pair_index"])
-    y_pred = model.predict(xy(split, "skip-offset")[0], batch_size=4096, verbose=0)
     m = {metrics.group_name(names, d): float(np.mean(offset_group_loss(F, d, base)(y_true, y_pred)))
          for d in groups}
     m["all"] = float(np.mean(offset_loss(F, base)(y_true, y_pred)))
     return m
 
 
-def per_pair_errors(run):
-    """{t, mm (P, k), deg (P, k), change (P, k, D) option C, cfg, m (saved), base (saved)}."""
-    from models.state_only import build_from_config     # TF only here
-    from scripts.train_state_only import xy
+def image_predictions(model, split, batch_size):
+    """NEW (B1): a train.py run's absolute action predictions, with evaluate()'s exact loop
+    (make_dataset in fixed order, model(inputs, training=False), output 0 = action_output)."""
+    from models.pipeline import make_dataset
+    return np.concatenate([model(x, training=False)[0].numpy()
+                           for x, _ in make_dataset(split, batch_size, shuffle=False)])
+
+
+def load_run(run):
+    """(cfg, stats, root, rot6d, model, load(split name) -> split, predict(split, exact) -> â).
+    State-only R1-C runs: tables only, build_from_config, model.predict on xy() (batch 1024
+    when `exact`, as train_state_only.py).
+    NEW (B1) train.py R1-C runs: frames (the memory-mapped cache), absolute=True,
+    run_config.build_model; predict = evaluate()'s loop with the run's batch size when `exact`
+    (val: bit-identical to the saved metrics on the same device), batch 256 otherwise."""
     out = OUTPUTS / run
     cfg = json.loads((out / "config.json").read_text())
-    if cfg.get("model_type") != "state_only" or cfg.get("absolute") != "skip-offset":
-        raise SystemExit(f"{run}: not a state-only R1-C (--absolute skip-offset) run")
+    if cfg.get("absolute") != "skip-offset":
+        raise SystemExit(f"{run}: not an R1-C (--absolute skip-offset) run")
     stats, root, rot6d = data.load_norm_stats(out / "norm_stats.json"), dataset_root(cfg), run_rot6d(cfg)
-    val = data.load_split("val", root=root, stats=stats, quat_ref=run_quat_ref(cfg, out),
-                          with_frames=False, episodes=None if cfg.get("max_episodes") is None
-                          else data.get_split_episodes("val", root)[:cfg["max_episodes"]],
-                          chunk=cfg["chunk"], keep_ranges=run_keep_ranges(cfg, out),
-                          history=cfg.get("history", False), rot6d=rot6d,
-                          history_steps=run_history_steps(cfg))   # NEW (A5)
-    groups = stats["action_chunk"]["groups"]
-    model = build_from_config(cfg, *data.feature_dims(root, rot6d), chunk_factor=val["chunk_factor"],
-                              groups=groups)   # NEW (A4): used by --split-paths runs only
+    image = cfg.get("model_type") != "state_only"   # train.py runs have no model_type
+    load = lambda split: data.load_split(
+        split, root=root, stats=stats, quat_ref=run_quat_ref(cfg, out), with_frames=image,
+        episodes=None if cfg.get("max_episodes") is None
+        else data.get_split_episodes(split, root)[:cfg["max_episodes"]],
+        chunk=cfg["chunk"], keep_ranges=run_keep_ranges(cfg, out),
+        history=cfg.get("history", False), rot6d=rot6d,
+        history_steps=run_history_steps(cfg),   # NEW (A5)
+        **({"absolute": True} if image else {}))   # NEW (B1): anchor_input + absolute target
+    if image:   # NEW (B1)
+        from models.run_config import build_model
+        model = build_model(cfg, stats)
+        predict = lambda split, exact: image_predictions(model, split,
+                                                         cfg["batch_size"] if exact else 256)
+    else:
+        from models.state_only import build_from_config     # TF only here
+        from scripts.train_state_only import xy
+        model = build_from_config(cfg, *data.feature_dims(root, rot6d),
+                                  chunk_factor=data.chunk_factor(stats),
+                                  groups=stats["action_chunk"]["groups"])   # NEW (A4): split runs
+        # exact: train_state_only.py section D's batch (1024), so val is bit-identical on GPU
+        predict = lambda split, exact: model.predict(xy(split, "skip-offset")[0], verbose=0,
+                                                     batch_size=1024 if exact else 4096)
     model.load_weights(str(out / "best.weights.h5"))
-    # NEW (A4): the final per-group loss on the full train and val pairs (tables only)
-    names_a = data.feature_names(root, rot6d)[1]
-    train = data.load_split("train", root=root, stats=stats, quat_ref=run_quat_ref(cfg, out),
-                            with_frames=False, episodes=None if cfg.get("max_episodes") is None
-                            else data.get_split_episodes("train", root)[:cfg["max_episodes"]],
-                            chunk=cfg["chunk"], keep_ranges=run_keep_ranges(cfg, out),
-                            history=cfg.get("history", False), rot6d=rot6d,
-                            history_steps=run_history_steps(cfg))
-    losses = {s: group_losses(model, sp, val["chunk_factor"], groups, names_a, cfg.get("loss", "huber"))
-              for s, sp in (("train", train), ("val", val))}
+    return cfg, stats, root, rot6d, model, load, predict
+
+
+def per_pair_errors(run):
+    """{t, mm (P, k), deg (P, k), change (P, k, D) option C, cfg, m (saved), base (saved)}."""
+    cfg, stats, root, rot6d, model, load, predict = load_run(run)
+    out = OUTPUTS / run
+    val = load("val")
+    groups, names_a = stats["action_chunk"]["groups"], data.feature_names(root, rot6d)[1]
+    pred_abs = predict(val, True)
+    # NEW (A4): the final per-group loss on the full train and val pairs
+    train = load("train")
+    losses = {"train": group_losses(predict(train, False), train, val["chunk_factor"], groups,
+                                    names_a, cfg.get("loss", "huber")),
+              "val": group_losses(pred_abs, val, val["chunk_factor"], groups, names_a,
+                                  cfg.get("loss", "huber"))}
     del train
     t = val["pair_index"]
     anchor_n = data.chunk_anchors(val, t)[0]
-    pred_abs = model.predict(xy(val, "skip-offset")[0], batch_size=4096, verbose=0)
     change = data.absolute_to_offsets(pred_abs, anchor_n, val["chunk_factor"])
     true = data.chunk_targets(val, t)
+    # NEW (B1): every saved chunk/* and copycat/* key recomputed from these predictions
+    saved = json.loads((out / "val_metrics.json").read_text())
+    re_m = metrics.chunk_metrics(change, true, anchor_n, stats, names_a)
+    re_m.update(metrics.copycat_metrics(change, true, anchor_n, stats, names_a))
+    keys = [k for k in re_m if k in saved]
+    rel = {k: abs(re_m[k] - saved[k]) / max(abs(saved[k]), 1e-12) for k in keys}
+    worst = max(rel, key=rel.get)
+    print(f"{run}: {len(keys)} saved chunk/copycat keys recomputed, {sum(v == 0 for v in rel.values())} "
+          f"exactly equal, max rel diff {rel[worst]:.2e} ({worst})")
+    if rel[worst] > REL_TOL:
+        raise SystemExit(f"{run}: recomputed {worst} differs from val_metrics.json by {rel[worst]:.2e}")
     scale = data.chunk_scale_per_dim(stats)
     anchor = data.unnormalise(anchor_n, stats, "action").astype(np.float64)[:, None, :]
     p_raw, t_raw = anchor + change * scale, anchor + true * scale
@@ -125,6 +171,7 @@ def per_pair_errors(run):
     return {"t": t, "mm": mm, "deg": deg, "mm_ss": mm_ss, "deg_ss": deg_ss,
             "past_mm": past_mm, "future_mm": mm_ss[:, -1],
             "change": change, "cfg": cfg, "prefix": prefix, "run": run, "losses": losses,
+            "keys_exact": f"{sum(v == 0 for v in rel.values())}/{len(keys)}",
             "abs": np.abs(pred_abs), "abs_true": np.abs(data.chunk_absolute_targets(val, t)),
             "m": json.loads((out / "val_metrics.json").read_text()),
             "base": json.loads((out / "chunk_baselines.json").read_text())}
@@ -179,6 +226,8 @@ def summarise(r, quadrants=None):
     for split, ls in r["losses"].items():   # NEW (A4): final per-group loss, option C
         for g, v in ls.items():
             s[f"final {split} loss {g}"] = v
+    s["saved keys exactly reproduced"] = r["keys_exact"]   # NEW (B1)
+    s["image model"] = str(r["cfg"].get("model_type") != "state_only")
     s["split paths / hidden"] = f"{r['cfg'].get('split_paths', False)}/{r['cfg'].get('hidden', 256)}"
     s["best check"] = r["cfg"]["best_epoch"]
     s["best epochs"] = r["cfg"].get("best_epoch_equiv")

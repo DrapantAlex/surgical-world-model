@@ -2209,3 +2209,57 @@ Nothing else is changed.
 - The cost: +37 % parameters, the best check at 58–68 epochs instead of 36, and more overfitting (val ÷ train 1.07 / 1.065 vs 1.045). [M]
 
 **Decision (12-10):** **K4 stays the base.** The gains on the means are near noise, they cost +37 % parameters and about twice the training, and Phase B will change the actor's input and capacity anyway (image features). A4 is recorded as an answered question: rotation does not need its own path, position benefits from its own capacity, and on the total loss it is a capacity effect. `--split-paths` stays in the code, off by default. No extra seeds: seeds only for the final configurations (Phase D). Open lead: position's step-1 error responds to dedicated capacity (or a larger share of the loss).
+
+### Phase B1: Phase A setup on the image model (plan, decided 2026-12-10)
+
+**Run** = M2 (`...-wmoff-abs-skipoff-l1-aug-actavg-val1000-seed0`: image + state + history, R1-C + L1, WM off through weights 0, `--augment`, `--actor-img avg`, `--state-skip`) + `--rot6d --norm group-minmax --history-steps 4` (Phase A's K4 setup), seed 0. Compared with M2 (the old setup) and K4 (the state-only actor).
+
+**My five lines** (written before the run)
+
+| | |
+|---|---|
+| Question | With the Phase A setup, does the image add information to the actor? |
+| Hypothesis | The image shows the scene (tissue, needle, phase), so it helps where kinematics cannot, especially at stops. |
+| Prediction | B1 < K4 in mm and deg, with the largest gain in the STOP group. |
+| Surprise | B1 ≈ K4 (the from-scratch encoder still adds nothing → B2), or B1 > K4 (more memorisation with more inputs). |
+| Change | M2 + `--rot6d --norm group-minmax --history-steps 4` (WM off). |
+
+**What was missing in the full model, and is now fixed** (`scripts/train.py`, `models/evaluation.py`, `models/run_config.py`):
+- `train.py` had no `--rot6d` and no `--history-steps`. Both are now flags, as in `train_state_only.py`: `--rot6d` needs `--chunk`, `--history-steps` needs `--history`. They are passed to `prepare_stats`, both `load_split` calls and the eval-only loads. Older runs read rot6d off and K = 1.
+- `evaluate()` used the quaternion action names for every run, which would have measured a 6D run with the wrong names. It now takes `rot6d`. The same goes for both `chunk_baseline_metrics` calls.
+- `config.json` recorded `action_dim` without rot6d. Fixed: 9 with 6D.
+- `results.csv` gets `rot6d` and `history_steps`.
+- Skip-offset runs now log `action_output_loss_kuka_pose` / `..._ori` (L_pos, L_rot) as metrics in `history.csv`, as in state-only A4.
+
+These already worked unchanged:
+- the WM state target (joint angles: rot6d does not touch it; group-minmax only renormalises it);
+- `--state-skip`, the glitch thresholds and copy_state / copy_frame;
+- the timeline and the augmentation;
+- the WM's action input (9-D through `build_model`).
+
+**Evaluation parity.** `look_phase_a.py` now rebuilds `train.py` runs: frames from the cache, `build_model`, and `evaluate()`'s exact prediction loop with the run's batch size. For state-only runs it uses `train_state_only.py`'s batch of 1024. Every saved `chunk/*` and `copycat/*` key is recomputed and compared, so M2, B1 and K4 are measured by the same code on the same 17,692 val pairs.
+- L_pos is comparable across all three: position is the same, and option C does not depend on the norm.
+- **L_rot of M2 is in quaternion units, so it is not comparable** with B1 and K4.
+
+**Confounds.**
+- B1 vs K4 differs in more than the image: the CNN's capacity (59.3 M parameters vs 59 k), the augmentation, and the unused WM branch.
+- B1 vs M2 differs in three settings at once (each one tested on the state-only actor in Phase A).
+- One seed, with new initial weights.
+- **Parameters:** 59,268,891, which is M2 + 57,504.
+  - The actor gets 55 more input rows (anchor +2, history +53), +14,080, and a wider head (16 × 9 instead of 16 × 7), +8,224.
+  - The WM branch (weight 0) gets +35,200 for the same 55 extra rows: the action input +2 and the history +53.
+
+**Checks before the run** [M]:
+- Flags off:
+  - `check_eval_unchanged compare pre-refactor` → **UNCHANGED** (39 / 51 / 51 keys, 0 differences);
+  - M2 re-evaluated (`--eval-only`, GPU): **85/86** keys exactly equal, the last (`next_image_mse`) within 1.6·10⁻¹³ (summation order).
+- `look_phase_a`:
+  - on M2: **51/51** saved `chunk/*` / `copycat/*` keys exactly reproduced, in 5 min including the 146,609 train pairs through the CNN;
+  - on K4: **51/51** exactly reproduced, with the numbers of the A5 table.
+- B1 smoke (`smoke-b1`: M2's flags + the three, 2 episodes):
+  - exit 0, untrained actor = a_n(t−1) exactly (first val batch);
+  - inputs: image (224, 224, 3), state 8, language 512, action 9, anchor 9, history 68; action_output (16, 9); `chunk/kuka_pose.ori_deg` keys (6D names); 59,268,891 parameters;
+  - in `history.csv`, ⅓ L_pos + ⅔ L_rot = the total loss within 6·10⁻⁸ (train 5·10⁻⁷). The per-output `val_action_output_loss` differs from both by 0.37 % on these 573 pairs, because Keras logs it as a mean of batch means and the last batch is smaller. On the full val split (553 batches) that effect is negligible;
+  - `look_phase_a` on the smoke run: 51/51 keys exactly reproduced.
+- **Eval-only on `smoke-b1`:** ~10⁻⁷ differences from `val_metrics.json`, and two eval-only runs differ from each other by the same size. With `TF_DETERMINISTIC_OPS=1` two runs are bit-identical. So this is GPU non-determinism (the convolution algorithm chosen per process), not the code path.
+- CLAUDE.md full-option `train.py` smoke: exit 0.

@@ -21,9 +21,11 @@ def baselines_json(canonical, trimmed=False):
     name = "baselines" + ("_canonical" if canonical else "") + ("_trimmed" if trimmed else "")
     return OUTPUTS / name / "baselines.json"
 
-def evaluate(model, val, stats, batch_size, root, factor=None, keep_ranges=None, glitch_thr=None):
+def evaluate(model, val, stats, batch_size, root, factor=None, keep_ranges=None, glitch_thr=None,
+             rot6d=False):
     """Predict every val pair (fixed order) and measure it with models/metrics.py.
-    glitch_thr (glitch_thresholds of the train split): adds the per-group state report."""
+    glitch_thr (glitch_thresholds of the train split): adds the per-group state report.
+    NEW (B1) rot6d: the action names of the 6D representation (the split's own)."""
     pred_action, true_action, pred_state, image = [], [], [], metrics.ImageMSE()
     for inputs, targets in make_dataset(val, batch_size, shuffle=False):
         a, s, img = model(inputs, training=False)
@@ -33,7 +35,7 @@ def evaluate(model, val, stats, batch_size, root, factor=None, keep_ranges=None,
         image.update(img.numpy(), targets["next_image_output"].numpy())
     t = val["pair_index"]
     physical = metrics.has_tissue_lift_layout(root)   # else core metrics only, no "extra/"
-    state_names, action_names = data.feature_names(root)
+    state_names, action_names = data.feature_names(root, rot6d)   # NEW (B1): rot6d
     if val.get("absolute"):   # NEW (Phase 2): absolute a_n(t+i) -> option-C offsets, R0's target
         anchor_n = data.chunk_anchors(val, t)[0]
         pred = data.absolute_to_offsets(np.concatenate(pred_action), anchor_n, val["chunk_factor"])
