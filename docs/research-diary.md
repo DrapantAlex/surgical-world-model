@@ -2067,3 +2067,43 @@ Table: `look_phase_a.py --runs <bar> <A1> <A3> --labels bar A1 A3` (each run reb
   - Δa lags read 136 real pre-window frames at K = 16.
 - State-only smoke (N1's flags + `--history-steps 4`): exit 0, history_input (P, 68), **59,024** parameters (as predicted), untrained = a_n(t−1) exactly on all 573 val pairs. `train.py` full-option smoke: exit 0.
 - Memory of the history array (full split, float32): K = 16 → 189 MB train + 22 MB val (K = 4: 47 + 5.5 MB; K = 8: 95 + 11 MB).
+
+### Results: Phase A5 (`...-abs-skipoff-l1-rot6d-gminmax-histk{4,8,16}-seed0`)
+
+`look_phase_a.py --runs <N1> <K4> <K8> <K16> --labels N1 K4 K8 K16` (each run rebuilt on its own val pairs, 17,692, the same for all four; recomputed means = `val_metrics.json`, rel diff 0) → `outputs/analysis/phase_a/N1_K4_K8_K16.json`. [M]
+
+| (17,692 val pairs) | N1 (K = 1) | **K = 4** | K = 8 | K = 16 |
+|---|---|---|---|---|
+| parameters | 45,968 | **59,024** | 76,432 | 111,248 |
+| mm mean / step 1 / step 8 / step 16 | 1.4431 / 0.0850 / 1.3586 / 2.8528 | **1.4046 / 0.0720 / 1.3166 / 2.8033** | 1.3899 / 0.0722 / 1.2999 / 2.7699 | 1.4012 / 0.0790 / 1.3135 / 2.7887 |
+| vs N1 | | −2.7 / −15.3 / −3.1 / −1.7 % | −3.7 / −15.1 / −4.3 / −2.9 % | −2.9 / −7.1 / −3.3 / −2.2 % |
+| deg mean / step 1 / step 8 / step 16 | 0.3787 / 0.0123 / 0.3605 / 0.7237 | **0.3667 / 0.0115 / 0.3472 / 0.7031** | 0.3657 / 0.0120 / 0.3460 / 0.7029 | 0.3707 / 0.0134 / 0.3518 / 0.7105 |
+| vs N1 | | −3.2 / −6.5 / −3.7 / −2.8 % | −3.4 / −2.4 / −4.0 / −2.9 % | −2.1 / +8.9 / −2.4 / −1.8 % |
+| × stand-still mm mean / step 1 / step 16 | 0.522 / 0.218 / 0.590 | 0.508 / 0.185 / 0.580 | 0.503 / 0.185 / 0.573 | 0.507 / 0.203 / 0.577 |
+| × stand-still deg mean / step 1 / step 16 | 0.681 / 0.139 / 0.737 | 0.659 / 0.130 / 0.716 | 0.657 / 0.136 / 0.716 | 0.666 / 0.152 / 0.723 |
+| mm all steps p99 / p99.9 / max | 8.54 / 16.07 / 29.15 | 8.35 / 15.74 / 29.75 | 8.23 / 15.26 / 29.59 | 8.34 / 15.64 / 30.84 |
+| deg all steps p99 / p99.9 / max | 4.26 / 8.12 / 13.42 | 4.17 / 7.94 / 14.02 | 4.06 / 7.76 / 13.64 | 4.15 / 7.66 / 13.95 |
+| copycat pos / rot | 0.829 / 0.654 | 0.855 / 0.672 | 0.866 / 0.697 | 0.865 / 0.701 |
+| train / val loss at the best check (val ÷ train) | 0.421 / 0.432 (1.026) | 0.399 / 0.416 (1.045) | 0.387 / 0.416 (1.075) | 0.392 / 0.424 (1.081) |
+| best check (epochs) | 171 (37.3) | 165 (36.0) | 194 (42.3) | 197 (43.0) |
+
+**START/STOP quadrants** (past motion |pos a(t−1) − pos a(t−17)| vs the true step-16 move, both split at the val median, 3.03 mm). Mean error vs N1, mm / deg; × stand-still deg at step 16 in brackets:
+
+| Quadrant (pairs) | N1 | K = 4 | K = 8 | K = 16 |
+|---|---|---|---|---|
+| still→still (7,288) | 0.576 mm / 0.081° (1.07) | +0.1 / −2.5 % (1.04) | −1.7 / −3.3 % (1.03) | −1.0 / −2.8 % (1.02) |
+| START (1,558) | 2.009 mm / 0.370° (0.77) | −0.6 / −2.0 % (0.75) | −1.8 / −1.6 % (0.76) | −1.7 / −0.4 % (0.77) |
+| STOP (1,558) | 1.083 mm / 0.208° (0.81) | −0.6 / **+2.0 %** (0.81) | −1.3 / **+4.7 %** (0.84) | −0.4 / **+10.2 %** (0.88) |
+| moving→moving (7,288) | 2.266 mm / 0.715° (0.71) | **−4.0 / −3.7 %** (0.68) | **−4.8 / −4.2 %** (0.68) | **−3.9 / −3.0 %** (0.69) |
+
+Δs zeros per lag (train): exactly 409·(j − 1) at lag j, i.e. j − 1 pairs per episode at the keep-window start (4 % of the pairs at lag 16). Δa: as N1 at every lag. [M]
+
+**In five lines**
+
+- A longer history helps a little: −2 to −4 % in mm and degrees, the tails slightly lower, all above R0's 3-seed spread (0.9 % mm, 0.3 % deg); one seed each, and for K > 1 seed 0 does not give N1's initial weights. [M]
+- The prediction is wrong on WHERE: step 1 gains most (−15 % mm at K = 4 and 8, ten times R0's step-1 spread of 1.5 %), steps 8–16 only −2 to −4 %. The history sharpens the next command more than the 16-step forecast. [M] Consistent with "averages the jitter". [H]
+- The start/stop hypothesis is not supported: START −0.6 to −1.8 % mm; at STOP, rotation gets WORSE with K (+2, +5, +10 %). The gain is in moving→moving (−4 to −5 %). [M]
+- The models move more (copycat 0.83 → 0.87 pos, 0.65 → 0.70 rot; 0 = stand-still, 1 = moves like the truth): good when the motion goes on, bad when it stops. This is the pre-registered surprise ("the model repeats its last motion"), but only at stops. [M] The mechanism (a trend extrapolated past the stop) is a guess. [H]
+- No gain from K = 4 to 8 beyond noise (1.0 % mm, 0.3 % deg ≈ R0's spread). K = 16 is worse than 8 everywhere and has the largest val/train ratio (1.08): more history, more overfitting. [M]
+
+**Decision (12-10):** K = 4 (`--history-steps 4`, run `...-gminmax-histk4-seed0`) is **adopted as the new base**. It has almost all of K = 8's gain (the difference is within noise), the smallest STOP worsening (+2 % deg), the smallest increase in overfitting, and 59k instead of 76k parameters. No extra seeds now: seeds only for the final configurations (Phase D). Open point: rotation at motion stops is the weak spot that a longer history makes worse.
