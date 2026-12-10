@@ -2168,3 +2168,44 @@ Nothing else is changed.
   - in `history.csv`, ⅓ L_pos + ⅔ L_rot = the logged action loss (train: 0 difference; val: 1·10⁻⁷ relative);
   - `look_phase_a.py` reads it, and its recomputed val L_pos / L_rot / loss equal the logged ones.
 - `train.py` full-option smoke: exit 0.
+
+### Results: Phase A4 (`...-gminmax-histk4-split-seed0`, `...-gminmax-histk4-h352-seed0`)
+
+`look_phase_a.py --runs <K4> <split> <wide> --labels K4 split wide` (each run rebuilt on its own val pairs, 17,692, the same for all three; recomputed means = `val_metrics.json`, rel diff 0) → `outputs/analysis/phase_a/K4_split_wide.json`. [M]
+
+| (17,692 val pairs) | **K4 (base)** | split (2 × 256) | wide (H = 352) | split vs wide |
+|---|---|---|---|---|
+| parameters | 59,024 | 81,040 | 81,104 | |
+| mm mean / step 1 / step 8 / step 16 | **1.4046 / 0.0720 / 1.3166 / 2.8033** | 1.3807 / 0.0621 / 1.2934 / 2.7671 | 1.3924 / 0.0657 / 1.3023 / 2.7895 | |
+| vs K4 | | −1.7 / −13.8 / −1.8 / −1.3 % | −0.9 / −8.8 / −1.1 / −0.5 % | −0.8 / −5.5 / −0.7 / −0.8 % |
+| deg mean / step 1 / step 8 / step 16 | **0.3667 / 0.0115 / 0.3472 / 0.7031** | 0.3652 / 0.0110 / 0.3463 / 0.6999 | 0.3623 / 0.0107 / 0.3433 / 0.6945 | |
+| vs K4 | | −0.4 / −4.3 / −0.3 / −0.5 % | −1.2 / −7.0 / −1.1 / −1.2 % | +0.8 / +2.8 / +0.9 / +0.8 % |
+| × stand-still mm mean / step 1 / step 16 | 0.508 / 0.185 / 0.580 | 0.500 / 0.160 / 0.572 | 0.504 / 0.169 / 0.577 | |
+| × stand-still deg mean / step 1 / step 16 | 0.659 / 0.130 / 0.716 | 0.656 / 0.125 / 0.712 | 0.651 / 0.121 / 0.707 | |
+| mm step 1 p99 / p99.9 | 0.473 / 1.268 | 0.397 / 1.083 | 0.422 / 1.162 | |
+| mm all steps p99 / p99.9 / max | 8.35 / 15.74 / 29.75 | 8.26 / 15.78 / 29.54 | 8.23 / 15.57 / 29.32 | |
+| deg all steps p99 / p99.9 / max | 4.17 / 7.94 / 14.02 | 4.08 / 7.89 / 13.96 | 4.01 / 7.81 / 13.61 | |
+| copycat pos / rot | 0.855 / 0.672 | 0.856 / 0.679 | 0.860 / 0.695 | |
+| final train L_pos / L_rot / all | 0.3148 / 0.4364 / 0.3959 | 0.2965 / 0.4250 / 0.3821 (−5.8 / −2.6 / −3.5 %) | 0.3049 / 0.4198 / 0.3815 (−3.1 / −3.8 / −3.6 %) | |
+| final val L_pos / L_rot / all | 0.3231 / 0.4631 / 0.4164 | 0.3155 / 0.4613 / 0.4127 (−2.4 / −0.4 / −0.9 %) | 0.3192 / 0.4575 / 0.4114 (−1.2 / −1.2 / −1.2 %) | |
+| val ÷ train loss at the best check | 1.045 | 1.074 | 1.065 | |
+| best check (epochs) | 165 (36.0) | 268 (58.5) | 313 (68.3) | |
+
+**START/STOP quadrants** (A5's masks). Mean error vs K4, mm / deg:
+
+| Quadrant (pairs) | K4 | split | wide |
+|---|---|---|---|
+| still→still (7,288) | 0.576 mm / 0.079° | −2.1 / −0.6 % | +0.1 / −2.7 % |
+| START (1,558) | 1.998 mm / 0.363° | −2.3 / +0.6 % | −2.3 / −0.1 % |
+| STOP (1,558) | 1.077 mm / 0.212° | −1.8 / −1.4 % | −1.3 / −0.6 % |
+| moving→moving (7,288) | 2.176 mm / 0.688° | −1.5 / −0.4 % | −0.8 / −1.2 % |
+
+**In five lines**
+
+- The prediction is reversed. Against wide (same capacity), split is better on position (−0.8 % mm, −5.5 % at step 1, final val L_pos −2.4 vs −1.2 %) and worse on rotation (+0.8 % deg, +2.8 % at step 1, final val L_rot −0.4 vs −1.2 %). [M]
+- On the training objective it is capacity: the full val loss is −0.9 % (split) and −1.2 % (wide) vs K4. That is the pre-registered surprise "split ≈ wide". [M]
+- Position and orientation do compete, but position is the side that loses: with its own 256 units it fits much better (train L_pos −5.8 %). [M] Rotation carries ⅔ of the loss (6 of 9 dims), so the shared features may favour it. [H] The hypothesis (rotation needs its own features from the endo360 joint) is not supported: rotation gains more from a wider shared layer than from its own path. [M]
+- The mean gains vs K4 (0.4–1.7 %) are about one to two times R0's seed spread (0.9 % mm, 0.3 % deg), and split vs wide (0.8 %) is at the noise level in mm. Only the step-1 position gain (−14 % / −9 %) is clearly outside noise, and it is small in absolute terms (0.072 → 0.062 mm). Both new models start from different initial weights. [M]
+- The cost: +37 % parameters, the best check at 58–68 epochs instead of 36, and more overfitting (val ÷ train 1.07 / 1.065 vs 1.045). [M]
+
+**Decision (12-10):** **K4 stays the base.** The gains on the means are near noise, they cost +37 % parameters and about twice the training, and Phase B will change the actor's input and capacity anyway (image features). A4 is recorded as an answered question: rotation does not need its own path, position benefits from its own capacity, and on the total loss it is a capacity effect. `--split-paths` stays in the code, off by default. No extra seeds: seeds only for the final configurations (Phase D). Open lead: position's step-1 error responds to dedicated capacity (or a larger share of the loss).
