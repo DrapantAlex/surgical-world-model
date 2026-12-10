@@ -17,7 +17,10 @@ For each run (rebuilt from its own config, stats and best weights, on its own va
     motion |pos a(t+15) - pos a(t-1)| (the true step-16 move), both in mm, each split at its
     median over the FIRST run's val pairs (the same masks for every run): still->still, START
     (still->moving), STOP (moving->still), moving->moving; per quadrant the mean mm / deg (all
-    steps, step 16) and x stand-still (the model's mean error / stand-still's, same pairs).
+    steps, step 16) and x stand-still (the model's mean error / stand-still's, same pairs);
+  - NEW (A4, --split-paths): split runs rebuilt with their groups; the final per-group loss
+    (the run's own loss, option C: L_pos, L_rot, and the full action loss) on the FULL train and
+    val pairs, recomputed from the best weights (also for runs trained before the metrics).
 Rotation per pair: quaternion runs -> quaternion_angle_deg (as chunk_metrics); --rot6d runs ->
 Gram-Schmidt angle (rotation_6d_angle_deg). Every run must have the same val pairs (checked).
 "ratio_standstill/step_XX" (Huber, option C) is NOT shown: not comparable across representations.
@@ -46,6 +49,21 @@ QS = (99, 99.9, 100)
 
 
 # --- A: one run's per-pair errors on its val pairs ---
+def group_losses(model, split, F, groups, names, loss):
+    """NEW (A4): {group name: the run's loss on that group's dims, option C} + "all", over every
+    pair of the split (best weights). sum_g (d_g / D) * L_g = "all"."""
+    from models.state_only import offset_group_loss, offset_loss
+    from scripts.train_state_only import xy
+    from models.run_config import LOSSES
+    base = LOSSES[loss][1]
+    y_true = data.chunk_absolute_targets(split, split["pair_index"])
+    y_pred = model.predict(xy(split, "skip-offset")[0], batch_size=4096, verbose=0)
+    m = {metrics.group_name(names, d): float(np.mean(offset_group_loss(F, d, base)(y_true, y_pred)))
+         for d in groups}
+    m["all"] = float(np.mean(offset_loss(F, base)(y_true, y_pred)))
+    return m
+
+
 def per_pair_errors(run):
     """{t, mm (P, k), deg (P, k), change (P, k, D) option C, cfg, m (saved), base (saved)}."""
     from models.state_only import build_from_config     # TF only here
@@ -61,8 +79,21 @@ def per_pair_errors(run):
                           chunk=cfg["chunk"], keep_ranges=run_keep_ranges(cfg, out),
                           history=cfg.get("history", False), rot6d=rot6d,
                           history_steps=run_history_steps(cfg))   # NEW (A5)
-    model = build_from_config(cfg, *data.feature_dims(root, rot6d), chunk_factor=val["chunk_factor"])
+    groups = stats["action_chunk"]["groups"]
+    model = build_from_config(cfg, *data.feature_dims(root, rot6d), chunk_factor=val["chunk_factor"],
+                              groups=groups)   # NEW (A4): used by --split-paths runs only
     model.load_weights(str(out / "best.weights.h5"))
+    # NEW (A4): the final per-group loss on the full train and val pairs (tables only)
+    names_a = data.feature_names(root, rot6d)[1]
+    train = data.load_split("train", root=root, stats=stats, quat_ref=run_quat_ref(cfg, out),
+                            with_frames=False, episodes=None if cfg.get("max_episodes") is None
+                            else data.get_split_episodes("train", root)[:cfg["max_episodes"]],
+                            chunk=cfg["chunk"], keep_ranges=run_keep_ranges(cfg, out),
+                            history=cfg.get("history", False), rot6d=rot6d,
+                            history_steps=run_history_steps(cfg))
+    losses = {s: group_losses(model, sp, val["chunk_factor"], groups, names_a, cfg.get("loss", "huber"))
+              for s, sp in (("train", train), ("val", val))}
+    del train
     t = val["pair_index"]
     anchor_n = data.chunk_anchors(val, t)[0]
     pred_abs = model.predict(xy(val, "skip-offset")[0], batch_size=4096, verbose=0)
@@ -93,7 +124,7 @@ def per_pair_errors(run):
     past_mm = np.linalg.norm(anchor[:, 0, pos] - past[:, pos], axis=-1) * POSITION_TO_MM
     return {"t": t, "mm": mm, "deg": deg, "mm_ss": mm_ss, "deg_ss": deg_ss,
             "past_mm": past_mm, "future_mm": mm_ss[:, -1],
-            "change": change, "cfg": cfg, "prefix": prefix, "run": run,
+            "change": change, "cfg": cfg, "prefix": prefix, "run": run, "losses": losses,
             "abs": np.abs(pred_abs), "abs_true": np.abs(data.chunk_absolute_targets(val, t)),
             "m": json.loads((out / "val_metrics.json").read_text()),
             "base": json.loads((out / "chunk_baselines.json").read_text())}
@@ -145,6 +176,10 @@ def summarise(r, quadrants=None):
             s[f"[{name}] {unit} step 16"] = float(e[:, -1].mean())
             s[f"[{name}] x ss {unit} mean"] = float(e.mean() / ss.mean())
             s[f"[{name}] x ss {unit} step 16"] = float(e[:, -1].mean() / ss[:, -1].mean())
+    for split, ls in r["losses"].items():   # NEW (A4): final per-group loss, option C
+        for g, v in ls.items():
+            s[f"final {split} loss {g}"] = v
+    s["split paths / hidden"] = f"{r['cfg'].get('split_paths', False)}/{r['cfg'].get('hidden', 256)}"
     s["best check"] = r["cfg"]["best_epoch"]
     s["best epochs"] = r["cfg"].get("best_epoch_equiv")
     c = r["cfg"].get("bound")

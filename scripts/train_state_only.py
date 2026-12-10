@@ -58,7 +58,8 @@ from models.references import (absolute_reference_huber, constvel_huber, standst
                                trainmean_huber)
 from models.run_config import (LOSSES, OUTPUTS, check_schedule, episodes_for, git_commit,
                                prepare_stats, save_json)
-from models.state_only import ABSOLUTE, HIDDEN, Z_LOSS, build_state_only_actor, offset_loss
+from models.state_only import (ABSOLUTE, HIDDEN, Z_LOSS, build_state_only_actor, offset_group_loss,
+                               offset_loss)
 from scripts.analysis.check_orientation_error import check_run
 from scripts.train import WANDB_PROJECT
 
@@ -120,6 +121,11 @@ def parse_args():
     p.add_argument("--norm", choices=list(data.NORMS), default="zscore",   # NEW (N1)
                    help="state/action normalisation: zscore (mean/std, every earlier run) or "
                         "group-minmax (own mid-range, one half-range x 1.1 per group)")
+    p.add_argument("--split-paths", action="store_true",   # NEW (Phase A4)
+                   help="one hidden path per action group (position / orientation): Dense(hidden, "
+                        "relu) on all inputs -> zero-initialised change per group, joined before "
+                        "R1-C's ÷F and skip; needs --absolute skip-offset; not with --bound / "
+                        "--tanh-output; default: one shared path (R1-C)")
     p.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
     args = p.parse_args()
     if args.val_every is not None and args.val_every <= 0:
@@ -128,6 +134,9 @@ def parse_args():
         p.error("--history-steps K needs --history and K >= 1")
     if args.absolute and not args.chunk:   # NEW (absolute)
         p.error("--absolute needs --chunk")
+    if args.split_paths and (args.absolute != "skip-offset" or args.bound is not None
+                             or args.tanh_output):   # NEW (A4)
+        p.error("--split-paths needs --absolute skip-offset, and not --bound / --tanh-output")
     if args.rot6d and not args.chunk:   # NEW (A1): the old E2 path measures quaternions itself
         p.error("--rot6d needs --chunk (A1 is defined on the chunk actor)")
     if args.bound is not None and (args.absolute != "skip-offset" or args.bound <= 0):   # NEW (A3)
@@ -149,6 +158,19 @@ def parse_args():
 def new_mode(args):
     """NEW (B): the history runs' setup (chunk and/or history): train.py's log names."""
     return bool(args.chunk or args.history)
+
+
+def group_loss_metrics(args, F, stats, root):
+    """NEW (A4): the run's own loss on each action group's dims (skip-offset runs only), as
+    metrics (no gradient): "loss_<group>" in history.csv, e.g. loss_kuka_pose (L_pos) and
+    loss_kuka_pose_ori (L_rot). sum_g (d_g / D) * loss_<g> = the action loss over all D dims."""
+    if args.absolute != "skip-offset":
+        return []
+    names = data.feature_names(root, args.rot6d)[1]
+    return [keras.metrics.MeanMetricWrapper(
+                offset_group_loss(F, dims, LOSSES[args.loss][1]),
+                name="loss_" + metrics.group_name(names, dims).replace(".", "_"))
+            for dims in stats["action_chunk"]["groups"]]
 
 
 # --- B: data: the model's inputs and targets for every pair t, as in get_pairs (no image) ---
@@ -227,7 +249,9 @@ def main():
                                    if args.history else 0,   # NEW (history steps): x K
                                    absolute=args.absolute, chunk_factor=F,   # NEW (absolute)
                                    bound=args.bound,                         # NEW (A3)
-                                   tanh_output=args.tanh_output)             # NEW (A3b)
+                                   tanh_output=args.tanh_output,             # NEW (A3b)
+                                   split_groups=(stats["action_chunk"]["groups"]   # NEW (A4)
+                                                 if args.split_paths else None))
     tanh_targets = {}
     if args.tanh_output:   # NEW (A3b): targets the tanh cannot reach (|a| >= 1)
         for s, split in (("train", train_split), ("val", val)):
@@ -263,6 +287,7 @@ def main():
                   loss=offset_loss(F, loss_fn) if args.absolute == "skip-offset" else loss_class(),
                   # NEW (B): the exact per-pair Huber, as run_config.build_model (in the loss's units)
                   metrics=([keras.metrics.MeanMetricWrapper(huber, name="huber")]
+                           + group_loss_metrics(args, F, stats, root)   # NEW (A4)
                            if new_mode(args) else None))
 
     cfg = {**vars(args), "model_type": "state_only", "encoder": "state_only",
@@ -403,6 +428,8 @@ def main():
                                 "bound": args.bound,         # NEW (A3)
                                 "norm": args.norm,           # NEW (N1)
                                 "tanh_output": args.tanh_output,   # NEW (A3b)
+                                "split_paths": args.split_paths,   # NEW (A4)
+                                "hidden": args.hidden,             # NEW (A4): the capacity control
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"], "best_epoch": cfg["best_epoch"],
                                 "val_every": args.val_every, "best_batch": cfg["best_batch"],

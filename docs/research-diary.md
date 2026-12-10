@@ -2107,3 +2107,64 @@ Table: `look_phase_a.py --runs <bar> <A1> <A3> --labels bar A1 A3` (each run reb
 - No gain from K = 4 to 8 beyond noise (1.0 % mm, 0.3 % deg ≈ R0's spread). K = 16 is worse than 8 everywhere and has the largest val/train ratio (1.08): more history, more overfitting. [M]
 
 **Decision (12-10):** K = 4 (`--history-steps 4`, run `...-gminmax-histk4-seed0`) is **adopted as the new base**. It has almost all of K = 8's gain (the difference is within noise), the smallest STOP worsening (+2 % deg), the smallest increase in overfitting, and 59k instead of 76k parameters. No extra seeds now: seeds only for the final configurations (Phase D). Open point: rotation at motion stops is the weak spot that a longer history makes worse.
+
+### Phase A4: separate position/orientation paths (plan, decided 2026-12-10)
+
+**Runs** = K4 (the base: N1 + `--history-steps 4`; 85 inputs = state 8 + a_n(t−1) 9 + history 68; 59,024 parameters; 1.404 mm / 0.367°), seed 0, plus:
+- **split:** `--split-paths`;
+- **wide:** `--hidden 352`, the capacity control.
+
+Nothing else is changed.
+
+**My five lines** (written before the runs)
+
+| | |
+|---|---|
+| Question | Do position and orientation compete for the shared hidden layer? |
+| Hypothesis | They need different features (position from the KUKA motion, rotation from the endo360 joint), so separate paths help. |
+| Prediction | split < wide: rotation improves most; position ≈ unchanged. |
+| Surprise | split ≈ wide (only capacity), or split worse (the tasks help each other). |
+| Change | `--split-paths` (vs K4); control `--hidden H`. |
+
+**The split model.**
+- One path per action group, from the run's own `action_chunk.groups`: position [0, 1, 2] and 6D orientation [3 … 8].
+- Each path is Dense(256, ReLU) on all 85 inputs, then a zero-initialised Dense(16 × d_g), reshaped to (16, d_g).
+- The changes are joined in group order. This is the original dim order: the builder checks that the groups are contiguous and in order. Then comes R1-C's single ÷F and + a_n(t−1), so `action_output` keeps its name and shape (16, 9).
+- Joining before the single ÷F and skip gives the same numbers as doing them per group: element (i, d) = a_n(t−1)_d + Δ_id / F_id. Decided 12-10.
+
+**Loss** unchanged: L1 on (â − a)·F, the mean over 16 × 9. It still picks the best check.
+
+**New metrics** (every skip-offset state-only run, train and val, in `history.csv`):
+- `loss_kuka_pose` (L_pos) and `loss_kuka_pose_ori` (L_rot): the same L1 option-C loss on one group's dims, logged as metrics only (no gradient).
+- ⅓ L_pos + ⅔ L_rot = the action loss.
+
+**The capacity confound and its control.**
+- Splitting doubles the hidden layer: split has 2·(85·256 + 256) + (256·48 + 48) + (256·96 + 96) = **81,040** parameters vs K4's 59,024. A gain from the split alone could therefore just be capacity.
+- The control is the shared model at the width with the closest count. Its count is 230·H + 144, so **H = 352 → 81,104** (+64; H = 351: −166).
+- My first estimate (72,336 / H = 339) had forgotten the state and the anchor in the input (68 instead of 85 inputs). [M]
+- How to read it:
+  - split < wide → separating the paths helps;
+  - split ≈ wide < K4 → it was capacity;
+  - split > wide → sharing helps.
+
+**Different initial weights.** Both new models have new weight shapes, so seed 0 does not give K4's initialisation. Differences of ~1 % between single runs are within what initialisation alone can do. (R0's 3-seed spread: 0.9 % mm, 0.3 % deg.)
+
+**Evaluation:** `look_phase_a.py` K4 / split / wide on the same 17,692 val pairs:
+- mm and degrees (mean, steps 1, 8, 16), × stand-still, tails, copycat, the train/val gap, the best check, and the four START/STOP groups;
+- the final L_pos, L_rot and full loss, recomputed from the best weights on the full train and val pairs (also for K4, which has no such columns in its `history.csv`).
+
+**Checks before the runs** [M]:
+- Flags off:
+  - `check_eval_unchanged compare pre-refactor` → **UNCHANGED**;
+  - the K4 run re-evaluated with the new code on a GPU: all **72/72** keys of `val_metrics.json` exactly equal.
+- `check_split_paths.py` (K4's stats, F, groups and the 17,692 real val inputs), all OK:
+  - the untrained split model gives a_n(t−1) exactly, with output (16, 9);
+  - a bias in path 0 moves exactly dims [0, 1, 2], and one in path 1 exactly [3 … 8];
+  - independence (random weights everywhere): noise on one path's weights leaves the other group's outputs bit-identical and changes its own;
+  - parameters: K4 59,024 (= saved), split 81,040, wide H = 352 81,104;
+  - ⅓ L_pos + ⅔ L_rot = the full L1 within 5·10⁻⁸ relative.
+- State-only smoke (K4's flags + `--split-paths`):
+  - exit 0, 81,040 parameters, untrained = a_n(t−1) exactly on all 573 val pairs;
+  - in `history.csv`, ⅓ L_pos + ⅔ L_rot = the logged action loss (train: 0 difference; val: 1·10⁻⁷ relative);
+  - `look_phase_a.py` reads it, and its recomputed val L_pos / L_rot / loss equal the logged ones.
+- `train.py` full-option smoke: exit 0.

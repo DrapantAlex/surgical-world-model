@@ -7,6 +7,8 @@ state -> action is close to forward kinematics and needs no image at all.
 NEW (B): the same actor head as the history runs, minus the image: optional action chunk
 (E8) and history input [Δs(t), Δa(t-1)] / scale (data.py D3). Defaults give the old E2 model.
 NEW (absolute): --absolute skip | direct, the chunk as absolute z-scored actions a_n(t+i).
+NEW (A4): --split-paths, one hidden path per action group (position / orientation), joined
+before R1-C's ÷F and skip.
 """
 import numpy as np
 from tensorflow import keras
@@ -68,9 +70,29 @@ def offset_loss(factor, base=keras.losses.huber):
     return loss
 
 
+def offset_group_loss(factor, dims, base=keras.losses.huber):
+    """NEW (A4): offset_loss on the dims of ONE action group only: base on ((â - a) * F)[..., dims],
+    the mean over 16 x len(dims). Used as a metric (no gradient): with groups of sizes d_g,
+    sum_g (d_g / D) * group loss = offset_loss over all D dims."""
+    F = np.asarray(factor, np.float32)
+    idx = np.asarray(dims)
+    def loss(y_true, y_pred):
+        d = keras.ops.take((y_pred - y_true) * F, idx, axis=-1)
+        return base(keras.ops.zeros_like(d), d)
+    return loss
+
+
+def check_split_groups(groups, action_dim):
+    """NEW (A4): the groups must be contiguous and in order (0..D-1 when concatenated), so that
+    joining the paths in group order gives the original dim order."""
+    flat = [i for g in groups for i in g]
+    if flat != list(range(action_dim)):
+        raise ValueError(f"--split-paths needs contiguous groups in dim order, got {groups}")
+
+
 def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=None,
                            history_dim=0, absolute=None, chunk_factor=None, bound=None,
-                           tanh_output=False):
+                           tanh_output=False, split_groups=None):
     # NEW (B): action_chunk = k -> k offsets from a(t-1), shape (k, action_dim), as swm.py (E8);
     #   history_dim = len(h(t)) = K * (state_dim + action_dim) -> one more Input, appended LAST to
     #   the actor's concat (the order of swm.py). 0 / None: the old E2 graph, unchanged.
@@ -89,6 +111,11 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
     # NEW (A3b) tanh_output (needs "skip-offset", not with bound): the skip inside a tanh on the
     #   final output, TanhSkip: â = tanh(atanh(a_n(t-1)) + Δ̂_C / F) instead of a_n(t-1) + Δ̂_C / F.
     #   The head, FixedScale, the loss and the target are R1-C's. False: R1-C, unchanged.
+    # NEW (A4) split_groups = the action groups (needs "skip-offset", not with bound / tanh_output):
+    #   one path per group g, Dense(hidden, relu) on ALL inputs -> zero-initialised
+    #   Dense(k * d_g) -> (k, d_g); the paths' changes are joined in group order (= the original
+    #   dim order, checked) to (k, action_dim), then R1-C's ÷F and + a_n(t-1) once, exactly as
+    #   the shared head (element (i, d) = a_n(t-1)_d + Δ_id / F_id either way). None: unchanged.
     if history_dim < 0:
         raise ValueError(f"history_dim must be >= 0, got {history_dim}")
     if absolute is not None and (absolute not in ABSOLUTE or action_chunk is None):
@@ -102,6 +129,11 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
     if tanh_output and (absolute != "skip-offset" or bound is not None):   # NEW (A3b)
         raise ValueError(f"tanh_output needs absolute='skip-offset' and no bound, "
                          f"got absolute={absolute!r}, bound={bound!r}")
+    if split_groups is not None:   # NEW (A4)
+        if absolute != "skip-offset" or bound is not None or tanh_output:
+            raise ValueError(f"split_groups needs absolute='skip-offset' and no bound / tanh_output, "
+                             f"got absolute={absolute!r}, bound={bound!r}, tanh_output={tanh_output}")
+        check_split_groups(split_groups, action_dim)
     state_input = keras.Input(shape=(state_dim,), name="state_input")
     anchor = ([keras.Input(shape=(action_dim,), name="anchor_input")]      # NEW (absolute)
               if absolute else [])
@@ -111,6 +143,19 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
     # the actor head of swm.py section C, fed with the state only (+ a(t-1)) (+ h(t))
     extra = anchor + history
     x = layers.Concatenate()([state_input] + extra) if extra else state_input
+    if split_groups is not None:   # NEW (A4): one hidden path per action group, then R1-C's skip
+        changes = []
+        for g, dims in enumerate(split_groups):
+            h = layers.Dense(hidden, activation="relu", name=f"path{g}_hidden")(x)
+            c = layers.Dense(action_chunk * len(dims), kernel_initializer="zeros",
+                             bias_initializer="zeros", name=f"path{g}_change")(h)
+            changes.append(layers.Reshape((action_chunk, len(dims)), name=f"path{g}_reshape")(c))
+        delta = layers.Concatenate(axis=-1, name="action_change")(changes)   # (k, D), dim order
+        delta = FixedScale(chunk_factor, name="offset_to_z")(delta)
+        repeated = layers.RepeatVector(action_chunk, name="anchor_repeat")(anchor[0])
+        action_output = layers.Add(name="action_output")([repeated, delta])
+        return keras.Model(inputs=[state_input] + extra, outputs=action_output,
+                           name="state_only_actor")
     a_x = layers.Dense(hidden, activation="relu")(x)
     if action_chunk is None:
         action_output = layers.Dense(action_dim, name="action_output")(a_x)
@@ -138,14 +183,20 @@ def build_state_only_actor(state_dim, action_dim, hidden=HIDDEN, action_chunk=No
     return keras.Model(inputs=inputs, outputs=action_output, name="state_only_actor")
 
 
-def build_from_config(cfg, state_dim, action_dim, chunk_factor=None):
+def build_from_config(cfg, state_dim, action_dim, chunk_factor=None, groups=None):
     """NEW (absolute): the state-only actor of a saved run, from its config.json (the same call
     as scripts/train_state_only.py). Runs saved before an option get its default (off).
-    chunk_factor: data.chunk_factor of the run's own stats; used only by "skip-offset"."""
+    chunk_factor: data.chunk_factor of the run's own stats; used only by "skip-offset".
+    NEW (A4) groups: stats["action_chunk"]["groups"] of the run's own stats; needed only by
+    --split-paths runs (older runs: off)."""
+    split = cfg.get("split_paths", False)
+    if split and groups is None:
+        raise ValueError("a --split-paths run needs groups (stats['action_chunk']['groups'])")
     return build_state_only_actor(
         state_dim, action_dim, cfg.get("hidden", HIDDEN), action_chunk=cfg.get("chunk"),
         # NEW (history steps): K lags of [Δs, Δa]; runs saved before the option: K = 1
         history_dim=(state_dim + action_dim) * cfg.get("history_steps", 1) if cfg.get("history", False) else 0,
         absolute=cfg.get("absolute"), chunk_factor=chunk_factor,
         bound=cfg.get("bound"),   # NEW (A3): runs saved before the option: None (unbounded)
-        tanh_output=cfg.get("tanh_output", False))   # NEW (A3b): older runs: off (R1-C's Add)
+        tanh_output=cfg.get("tanh_output", False),   # NEW (A3b): older runs: off (R1-C's Add)
+        split_groups=groups if split else None)      # NEW (A4): older runs: off

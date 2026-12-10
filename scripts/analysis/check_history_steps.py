@@ -34,9 +34,9 @@ KS = (4, 16)
 REL_TOL = 1e-3   # N1 saved (GPU, TF32) vs recomputed: the tolerance of look_phase_a
 
 
-# --- A: the N1 run's setup ---
-def n1_setup():
-    out = OUTPUTS / N1
+# --- A: a run's setup (default: N1) ---
+def n1_setup(run=N1):
+    out = OUTPUTS / run
     cfg = json.loads((out / "config.json").read_text())
     stats = data.load_norm_stats(out / "norm_stats.json")
     kw = dict(root=dataset_root(cfg), stats=stats, quat_ref=run_quat_ref(cfg, out),
@@ -108,14 +108,22 @@ def check_lags(kw, keep_ranges, episodes_of, label):
     return ok
 
 
-# --- C: N1 re-evaluation (val, tables only) ---
+# --- C: re-evaluation of a state-only R1-C run (val, tables only); default N1 ---
+def reevaluate(run=N1):
+    """NEW (A4): any state-only skip-offset run (also --history-steps / --split-paths), used by
+    check_split_paths.py too. True if every saved key is within REL_TOL (exact on GPU)."""
+    return check_n1(*n1_setup(run))
+
 def check_n1(out, cfg, stats, kw, keep_ranges):
     from models.evaluation import chunk_baseline_metrics   # TF only here
     from models.state_only import build_from_config
     from scripts.train_state_only import xy
     root, rot6d = kw["root"], kw["rot6d"]
-    val = data.load_split("val", keep_ranges=keep_ranges, history_steps=1, **kw)
-    model = build_from_config(cfg, *data.feature_dims(root, rot6d), chunk_factor=val["chunk_factor"])
+    val = data.load_split("val", keep_ranges=keep_ranges, history=cfg.get("history", False),
+                          history_steps=cfg.get("history_steps", 1),
+                          **{k: v for k, v in kw.items() if k != "history"})
+    model = build_from_config(cfg, *data.feature_dims(root, rot6d), chunk_factor=val["chunk_factor"],
+                              groups=stats["action_chunk"]["groups"])   # NEW (A4)
     model.load_weights(str(out / "best.weights.h5"))
     t = val["pair_index"]
     # train_state_only.py section D, the R1-C branch (no --bound, no --tanh-output)
@@ -153,7 +161,7 @@ def main():
 
     if args.n1:
         print(f"\n2. N1 re-evaluated (val, new code, K = 1) vs its saved val_metrics.json")
-        ok &= check_n1(out, cfg, stats, kw, keep_ranges)
+        ok &= reevaluate(N1)
 
     print("\n3. history array size, full splits (float32, all rows; N from N1's splits)")
     # rows = untrimmed chunk pairs + k per episode (a chunk-k episode of T rows has T - k pairs)
