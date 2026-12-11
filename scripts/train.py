@@ -139,6 +139,9 @@ def parse_args():
     p.add_argument("--val-every", type=int, default=None,
                    help="validate (full val split) every N training batches instead of once per "
                         "epoch; --epochs, --patience, --vis-every stay in real epochs")
+    p.add_argument("--backbone-lr-ratio", type=float, default=1.0,   # NEW (B3a)
+                   help="fine-tuned backbone (no --freeze-encoder): its learning rate = RATIO x "
+                        "--lr, with its own Adam (MultiOptimizer); 1.0 = one Adam for everything")
     p.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
     p.add_argument("--deterministic", action="store_true", help="deterministic TF ops (slower)")
     p.add_argument("--eval-only", action="store_true",
@@ -164,6 +167,11 @@ def parse_args():
         p.error("--rot6d needs --chunk (A1 is defined on the chunk actor)")
     if args.actor_img != "flat" and args.encoder != "simple_cnn":   # NEW (M2)
         p.error("--actor-img avg needs the spatial map of simple_cnn (backbones are already pooled)")
+    if args.backbone_lr_ratio <= 0:   # NEW (B3a)
+        p.error("--backbone-lr-ratio must be > 0")
+    if args.backbone_lr_ratio != 1.0 and (args.freeze_encoder or args.encoder == "simple_cnn"):
+        p.error("--backbone-lr-ratio needs a trainable pretrained backbone (no --freeze-encoder, "
+                "not simple_cnn)")
     if args.state_skip and args.state_delta:
         p.error("--state-skip and --state-delta are two different state heads: choose one")
     # keep-ranges files are checked here, before the run folder exists
@@ -389,6 +397,7 @@ def train(args):
                                 "actor_img": args.actor_img,                    # NEW (M2)
                                 "rot6d": args.rot6d,                            # NEW (B1)
                                 "history_steps": args.history_steps,            # NEW (B1)
+                                "backbone_lr_ratio": args.backbone_lr_ratio,    # NEW (B3a)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"],
                                 "best_epoch": cfg["best_epoch"],

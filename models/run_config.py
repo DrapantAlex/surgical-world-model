@@ -41,7 +41,8 @@ REPO = Path(__file__).resolve().parents[1]   # models/run_config.py -> the repo 
 # --- B: readers of a run's config.json and files (defaults = older runs) ---
 def freeze_label(cfg):
     if not cfg["freeze_encoder"]:
-        return "trainable"
+        r = run_backbone_lr_ratio(cfg)   # NEW (B3a): "ft-x0.1" = fine-tuned at 0.1 x lr (no space: also in default run names)
+        return "trainable" if r == 1.0 else f"ft-x{r:g}"
     return f"frozen+last{cfg['unfreeze_last_n']}" if cfg["unfreeze_last_n"] else "frozen"
 
 def dataset_root(cfg):
@@ -112,6 +113,11 @@ def run_rot6d(cfg):
     checks stop a script that forgets it)."""
     return cfg.get("rot6d", False)
 
+def run_backbone_lr_ratio(cfg):
+    """NEW (B3a): the backbone's learning rate as a ratio of --lr; runs saved before
+    --backbone-lr-ratio: 1.0 (one Adam for every variable)."""
+    return cfg.get("backbone_lr_ratio", 1.0)
+
 def run_norm(cfg):
     """NEW (N1): the input normalisation (one of data.NORMS); runs saved before --norm: "zscore".
     (A rebuilt run reads offset/divisor from its own norm_stats.json; this is for records and
@@ -174,7 +180,7 @@ def build_model(cfg, stats):
                                     history_dim=(state_dim + action_dim) * run_history_steps(cfg) if run_history(cfg) else 0,
                                     absolute=absolute, chunk_factor=F,   # NEW (Phase 2)
                                     actor_img=run_actor_img(cfg))        # NEW (M2)
-    model.compile(optimizer=keras.optimizers.Adam(learning_rate=cfg["lr"]),
+    model.compile(optimizer=make_optimizer(cfg, model),   # NEW (B3a): was Adam(lr) inline
                   loss={"action_output": action_loss,   # NEW (Phase 2): was keras.losses.Huber()
                         "next_state_output": "mse" if factor is None else scaled_huber(factor),
                         "next_image_output": "mse"},
@@ -190,6 +196,24 @@ def build_model(cfg, stats):
                            "next_image_output":
                            [keras.metrics.MeanMetricWrapper(keras.losses.mse, name="mse")]})
     return model
+
+
+def make_optimizer(cfg, model):
+    """NEW (B3a): ratio 1.0 (the default, every older run) = one Adam(lr), as before.
+    Otherwise two Adams in Keras' MultiOptimizer: the backbone's trainable variables (its conv
+    kernels and biases; BatchNorm is frozen) at ratio x lr, every other variable at lr.
+    - Not gradient scaling: Adam divides each update by the gradient's running size, so a
+      gradient x 0.1 gives the same step. The learning rate itself must differ.
+    - Selected by variable identity, not by a path regex: the backbone's variable paths carry
+      no backbone prefix (e.g. "conv1_conv/kernel")."""
+    ratio = run_backbone_lr_ratio(cfg)
+    if ratio == 1.0:
+        return keras.optimizers.Adam(learning_rate=cfg["lr"])
+    backbone = {id(v) for v in model.get_layer(cfg["encoder"]).trainable_variables}
+    backbone_adam = keras.optimizers.Adam(learning_rate=ratio * cfg["lr"])
+    rest_adam = keras.optimizers.Adam(learning_rate=cfg["lr"])
+    return keras.optimizers.MultiOptimizer(
+        lambda v: backbone_adam if id(v) in backbone else rest_adam)
 
 
 def group_loss_metrics(cfg, stats, F, loss_fn):

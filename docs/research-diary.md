@@ -2364,3 +2364,54 @@ Of B2's 28.5 M trainable parameters, about 27.8 M are the WM branch at weight 0:
 - `look_phase_a` on the smoke run: saved keys reproduced within 4·10⁻⁵ relative. Two runs of the same analysis differ from each other by the same amount (every reported number within 1.5·10⁻⁴; largest on single-pair tails). So ResNet's evaluation on the GPU is not bit-reproducible (TF32 non-determinism over ~50 convolutions), but the noise is far below the effects compared.
 - CLAUDE.md full-option `train.py` smoke: exit 0.
 - **Time per batch.** Steady state (200 training batches, batch 32, augmentation on, same GPU, B1's smoke model vs B2's): B2 130–149 ms vs B1 134 ms. Smoke checks of 1000 batches: B2 172.7 s vs B1 144.3 s (1.2×). Both were measured under heavy machine load (load average ~76). The bottleneck is the CPU input pipeline (augmentation), not the frozen ResNet. Expected: B2 ≈ 1.0–1.2× B1, i.e. ~70–80 s per check at B1's conditions (B1: 66.5 s median, 168 checks, 194 min).
+
+### Phase B3a: fine-tuned encoder (plan, decided 2026-12-11)
+
+B2 + one change: the ResNet50 backbone trains, starting from ImageNet, with its own learning rate = 0.1 × lr (3·10⁻⁵ vs 3·10⁻⁴; ACT uses 1·10⁻⁵ vs 1·10⁻⁴, the same 1/10). BatchNorm stays frozen. Same data, flags, augmentation, WM off, seed 0, global average pooling. Run `star-il-resnet50-ft01-latent512-canonq-chunk16-trim-skip-hist-wmoff-abs-skipoff-l1-aug-rot6d-gminmax-histk4-val1000-seed0`.
+
+**In five lines**
+- **Question:** does adapting the pretrained encoder help the actor?
+- **Hypothesis:** the domain gap (ImageNet vs endoscope) is why frozen features don't help.
+- **Prediction:** B3a < B2 and B3a < K4 in mm / deg, most at STOP.
+- **Surprise:** B3a ≈ B2 (the encoder is not the bottleneck, e.g. pooling loses position → B3b spatial), or B3a > K4 (overfitting from ~24 M trainable parameters on 409 episodes).
+- **Change:** B2 + backbone trainable (BN frozen), backbone LR = 0.1 × LR (`--backbone-lr-ratio 0.1`, no `--freeze-encoder`).
+
+**BatchNorm stays frozen (as ACT's FrozenBatchNorm2d).** Keras BN has two separate switches, and the encoder sets both:
+- `layer.trainable = False` (every BN layer, in `keras_application`): gamma and beta are not trainable variables, so they get no update; and since TF 2.0 a non-trainable BN also runs in inference mode (batch statistics are used only `if training and self.trainable`);
+- `backbone(x, training=False)`: the moving mean and variance are used and never updated.
+Inference-mode BN is the fixed affine map γ·(x − μ)/√(σ² + ε) + β, as FrozenBatchNorm2d. This already held before B3a: without `--freeze-encoder` exactly the 106 conv kernels and biases train (23,481,472 parameters), no BN variable (106,240 parameters). Pitfall: setting `backbone.trainable = True` after the BN loop would re-enable gamma and beta.
+
+**The backbone learning rate.**
+- Not by scaling the gradients: Adam divides each update by the gradient's running size, so a gradient × 0.1 gives the same step. The learning rate itself must differ.
+- Keras 3's `MultiOptimizer` (two Adams: backbone at 0.1 × lr, the rest at lr), in `run_config.make_optimizer`; `--backbone-lr-ratio 1.0` (the default, every older run) builds the single Adam as before (`check_eval_unchanged`: UNCHANGED).
+- The backbone variables are selected by identity, not by Keras' path regex: their paths carry no backbone prefix (`conv1_conv/kernel`).
+
+**Checks (smoke `smoke-b3a`, 2 episodes, GPU 0), all pass.**
+- Smoke: exit 0; untrained actor = a_n(t−1) exactly; 52,125,019 parameters, 52,018,779 trainable (B2: 28,537,307); config `backbone_lr_ratio: 0.1`, label `ft-x0.1`. The flag is refused with `--freeze-encoder`, with `simple_cnn` and when ≤ 0.
+- `check_frozen_backbone.py` (fine-tuned mode): preprocessing bit-exact; the trainable backbone variables are exactly the 106 conv kernels and biases, all 106 changed from ImageNet; all 212 BN variables (gamma, beta, moving mean / variance) bit-identical.
+- `check_fine_tune.py` (new; model A = MultiOptimizer vs model B = one Adam, same weights and batches, deterministic ops):
+  - step 1: the backbone moves by exactly 0 in both. The zero-initialised R1-C change layer passes no gradient upstream on the first step (∂L/∂h = Wᵀ·… = 0), so the encoder starts learning on step 2;
+  - step 2 (gradients bit-identical in A and B, learning rates 3·10⁻⁵ / 3·10⁻⁴): every one of the 23,481,472 backbone updates satisfies |dA − 0.1·dB| ≤ the float32 storage and Adam rounding; median ratio 0.1000000 (largest update 0.1000033); actor updates A = B bit for bit;
+  - after 3 steps: the 16 WM-only variables (27,822,923 parameters) bit-identical (loss weights 0 → zero gradient → Adam update 0), every backbone and actor variable changed, all BN variables unchanged. So B3a trains only actor + backbone.
+  - A first version compared dA / dB element by element and failed: an update below one rounding step of its weight reads as 0 or 2 ulps, and weights that start at 0 (the conv biases) are dominated by Adam's own float32 rounding. The test is now the explicit bound.
+- `look_phase_a` reproduces the smoke run's saved keys within 4.4·10⁻⁵ (the GPU noise seen in B2); `--eval-only` reproduces its `val_metrics.json` bit for bit (86 of 86 keys).
+- CLAUDE.md full-option smoke: exit 0.
+
+**Cost (measured, batch 32, augmentation on, 2 episodes, machine load average ~120).**
+
+| | time per batch | peak GPU memory |
+|---|---|---|
+| B2 frozen | 170–179 ms | 1.02 GiB |
+| fine-tuned, one Adam | 159–179 ms | 3.16 GiB |
+| fine-tuned, two Adams ×0.1 | 182 ms | 3.15 GiB |
+
+The run stays CPU-bound (augmentation), so it should take about as long as B2. Memory triples (activations kept for the backward pass, Adam moments for 23.5 M more weights) and still fits; batch 32 unchanged.
+
+**Observation to watch [H].** After the smoke run's 100 steps at 3·10⁻⁵, the pooled features on the same 573 val frames changed a lot: mean 0.64 → 0.089, zeros 4.8 % → 44.6 %, 54 of 2048 features always 0 (B2 smoke: none). Even a small backbone learning rate moves ImageNet's features quickly, here on only 2 episodes. In the real run this could be useful adaptation or a collapse of the features. `check_frozen_backbone` on the finished run gives the same statistics for comparison.
+
+**Confounds.**
+- One seed.
+- +23.5 M trainable parameters (52.0 M in total, of which 27.8 M are the unused WM branch).
+- The per-group learning rate is a second difference from "plain" fine-tuning, but it is fixed by design (ACT's 1/10), not tuned.
+- B2 may still be running when B3a starts: this shares the CPU, so it slows both runs, but doesn't change their numbers.
+- B2's status at B3a's start: to fill in.
