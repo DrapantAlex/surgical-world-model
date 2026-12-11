@@ -2493,3 +2493,94 @@ Adapted or collapsed? **Adapted into sparse, episode-specific features, not swit
 - **B3a > K4 (faster memorisation):** fine-tuning turns the features sparse and episode-specific within ~2 epochs; the wrong episode's frame hurts twice as much as no scene.
 - Rotation suffers most with ResNet (final val L_rot +8 % for both), and so does step 1 (+25–69 %): the image disturbs the short-horizon prediction the kinematics already do well.
 - So far no encoder makes the image add information over K4. With imitation alone, a richer image representation mostly adds a way to recognise the demonstration.
+
+### Phase C1: world model on, image head only (plan, decided 2026-12-11)
+
+Tags: **[M]** = measured on my files, **[H]** = hypothesis (not tested).
+
+C1 = B1 (simple_cnn, `--actor-img avg`, the Phase A setup, augmentation, seed 0) + `--w-next-image 1.0`. That is the only difference: the next-state weight stays 0, as in B1. B1 is the WM-off reference; K4 is the state-only bar.
+
+**Run:** `star-il-simplecnn-latent512-canonq-chunk16-trim-skip-hist-wimg1-abs-skipoff-l1-aug-actavg-rot6d-gminmax-histk4-val1000-seed0`
+
+#### C0: measured before choosing the weights (`look_wm_scales.py` → `outputs/analysis/wm_scales/c0.json`)
+
+B1's model with every head on, on 40 train / 8 val episodes (14,839 / 2,728 pairs), two loops of 500 steps:
+- **fresh:** B1's start. The actor trains the encoder; each WM head trains only its own layers.
+- **b1:** B1's best weights, with only the WM heads training.
+
+"Push" = ‖∂L_k/∂(encoder weights)‖. [M]
+
+| head (units) | start | fresh, 500 steps | b1, 500 steps | copy | constant velocity |
+|---|---|---|---|---|---|
+| actor (L1, option C) | 0.740 | 0.538 | 0.379 (fixed) | stand-still 0.740 | 0.731 |
+| next state (MSE, group-minmax) | 1.12·10⁻⁵ | 1.12·10⁻⁵ | 1.12·10⁻⁵ | **1.12·10⁻⁵** | 1.66·10⁻⁵ |
+| next image (MSE, [0, 1]) | 0.111 | 0.027 | 0.027 | 6.6·10⁻⁴ | 1.2·10⁻³ |
+
+| image push ÷ actor push | per training batch, median [p10, p90] | over 20 fixed val batches |
+|---|---|---|
+| fresh, steps 2–10 | 0.004 | |
+| fresh, steps 11–100 | 0.13 [0.008, 0.59] | |
+| fresh, steps 401–500 | 0.084 [0.026, 0.27] | 0.61 |
+| b1, steps 401–500 | 0.17 [0.09, 0.38] | 1.25 |
+
+- **The state target is endo360 noise under group-minmax:** 99.7 % of B1's full-val next-state loss is the single endo360 dim (copy 1.34·10⁻⁴ vs 6·10⁻⁸ per KUKA dim). For KUKA, constant velocity beats copy by 10×, and the WM gets Δs(t) in its history input. [M]
+- **The state head learns nothing beyond copy in 500 steps,** and its push is 2·10⁻⁵ of the actor's (exactly 0 after the fresh loop; dead hidden units are a guess [H]). A push-matched weight would be ≈ 5·10³–5·10⁴, on noise. [M]
+- **The image head learns fast** (0.111 → 0.027), but it is still 40× worse than copy_frame. [M]
+- **The image share grows with training** (0.004 → 0.08 → 0.17 per batch), and it is 4–7× larger on the averaged gradient than per batch: the actor's gradients cancel more across batches. Adam's momentum averages ≈ 10 batches, so the share that steers lies between the two. [M; the "between" is H]
+- **cos(actor, image) on the encoder: −0.28 (fresh) and −0.18 (b1; −0.60 with the decoder untrained).** The image pushes slightly against the actor. [M]
+- **On step 1 the encoder's update is 100 % image** for any image weight > 0: the zero-initialised actor and state heads give exactly 0 push, and Adam makes the first step full size. [M for the 0 push]
+
+**Decisions (12-11):**
+- **Image weight 1.0** (10× the Open-X default). From C0 this gives a push of ≈ 0.08–0.17 per batch and 0.6–1.25 on the average. The default 0.1 would give ≤ 0.1, which is November's "WM not really on" again.
+- **State weight 0.** The head ≈ copy with ≈ 0 push, so training it adds nothing. It returns later with a new target (KUKA only, or a future-state chunk).
+- **Fixed weights first, adaptive second.** The November controller (removed in `129aa08`) would drive w_state to its cap on a noise target. It would also start at 0, because the zero-initialised actor gives ‖g_a‖ = 0 at step 1.
+
+#### What is different from November
+
+- **Then:** with Huber the WM was ≈ 0.1 % of the loss and ≤ 0.5 % of the encoder's push. "WM on = WM off" (11-23). The experiment (c) screens with the push held at ρ = 0.1, 0.3 and 1.0 × the actor's (11-26) did not beat 0.548 × stand-still.
+- **Now:**
+  - the Phase A actor setup (L1 option C, R1-C, rot6d, group-minmax, K = 4);
+  - augmentation on frame t and the target t+1;
+  - `check_image_use`, which tells scene use from episode memorisation;
+  - C0's measured shares;
+  - the finding that the state target is endo360 noise.
+
+#### My five lines (written before the run)
+
+| | |
+|---|---|
+| Question | Does the WM's next-image prediction make the shared encoder useful to the actor? |
+| Hypothesis | Predicting the next frame forces the encoder to represent the scene's dynamics, not the episode's look, so the actor can use the image beyond kinematics. |
+| Prediction | C1 < B1 and < K4 in mm and degrees, also in the STOP group. `check_image_use`: the "other episode" penalty no larger than the "mean frame" penalty, and the image share of the actor's input does not collapse. |
+| Surprise | C1 ≈ B1 (the WM learns but the actor doesn't use it), or C1 > B1 (the image push, at cos −0.2 to −0.3, bends the encoder away from the actor). |
+| Change | B1 + `--w-next-image 1.0` (the state weight stays 0). |
+
+**Stop rule (pre-registered):**
+- at check 60, val_action_output_loss > 0.44 → stop (B2's rule; B1 was at ≈ 0.424 there);
+- also stop on B3a's memorisation signs: val rising for 10 checks while train falls below K4's best val (0.416).
+
+**Decision tree after C1:**
+- **(green) The actor improves:** strengthen the WM. Next: future-state chunk → latent prediction → more image steps.
+- **(orange) The WM learns, the actor is the same, and image use shifts to scene information:** history dropout, then 2 frames.
+- **(purple) The WM learns, the actor is the same, and the image is still an episode ID:** cropping and augmentation, regularisation, latent prediction.
+- **(red A) The actor gets worse:** the WM dominates the encoder. Rebalance: a lower image weight, or adaptive.
+- **(red B) The WM barely beats its copy baseline:** the target is too easy. Next: future-state chunk, k-step image targets. The state head is already here (C0), which is why it is off in C1.
+
+**After the run:**
+- `look_phase_a` (B1 / C1 / K4);
+- `check_image_use` on C1, which now also reports the WM's next-image MSE with (b) and (c);
+- `look_wm_scales --run <C1> --steps 0`: C1's actual image ÷ actor push and cosine at its best check.
+
+#### Checks before launch (all passed) [M]
+
+| check | result |
+|---|---|
+| `check_eval_unchanged compare pre-refactor` | UNCHANGED |
+| smoke `smoke-c1` (B1's flags + `--w-next-image 1.0`, 2 episodes) | exit 0; untrained actor = a_n(t−1) exactly; val image MSE 0.11 → 0.081 in 50 batches; val next-state loss = copy |
+| the state head is not trained | `state_change` kernel and bias exactly 0 in the best weights (as in B1) |
+| the image head trains and pushes | the decoder moved; image push on the encoder 0.025 vs actor 0.036 (`look_wm_scales --run smoke-c1 --steps 0`) |
+| cost (`smoke-c1` vs B1's config, 200 steady batches, same GPU) | 161 vs 166 ms per batch, peak 1.55 GiB both. With the weight at 0, B1 already ran the decoder forward and backward. Expected time ≈ B1's (≈ 69 s per check) |
+| `look_phase_a`, `check_image_use` on `smoke-c1` | run; keys reproduced within 3.2·10⁻⁶ |
+| CLAUDE.md full-option smoke | exit 0 |
+
+**Confounds:** one seed. B1 is the only WM-off reference at this setup.
