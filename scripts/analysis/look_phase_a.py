@@ -41,7 +41,7 @@ import sys
 
 import numpy as np
 
-from models import data, metrics
+from models import data, evaluation, metrics
 from models.metrics import POSITION_TO_MM, quaternion_angle_deg, rotation_6d_angle_deg
 from models.run_config import (OUTPUTS, dataset_root, run_history_steps, run_keep_ranges,
                                run_quat_ref, run_rot6d)
@@ -85,7 +85,7 @@ def load_run(run):
     run_config.build_model; predict = evaluate()'s loop with the run's batch size when `exact`
     (val: bit-identical to the saved metrics on the same device), batch 256 otherwise."""
     out = OUTPUTS / run
-    cfg = json.loads((out / "config.json").read_text())
+    cfg = stopped_run_fields(run, json.loads((out / "config.json").read_text()))   # NEW (B2/B3a)
     if cfg.get("absolute") != "skip-offset":
         raise SystemExit(f"{run}: not an R1-C (--absolute skip-offset) run")
     stats, root, rot6d = data.load_norm_stats(out / "norm_stats.json"), dataset_root(cfg), run_rot6d(cfg)
@@ -135,7 +135,7 @@ def per_pair_errors(run):
     change = data.absolute_to_offsets(pred_abs, anchor_n, val["chunk_factor"])
     true = data.chunk_targets(val, t)
     # NEW (B1): every saved chunk/* and copycat/* key recomputed from these predictions
-    saved = json.loads((out / "val_metrics.json").read_text())
+    saved = json.loads((out / cfg["metrics_file"]).read_text())
     re_m = metrics.chunk_metrics(change, true, anchor_n, stats, names_a)
     re_m.update(metrics.copycat_metrics(change, true, anchor_n, stats, names_a))
     keys = [k for k in re_m if k in saved]
@@ -173,8 +173,31 @@ def per_pair_errors(run):
             "change": change, "cfg": cfg, "prefix": prefix, "run": run, "losses": losses,
             "keys_exact": f"{sum(v == 0 for v in rel.values())}/{len(keys)}",
             "abs": np.abs(pred_abs), "abs_true": np.abs(data.chunk_absolute_targets(val, t)),
-            "m": json.loads((out / "val_metrics.json").read_text()),
-            "base": json.loads((out / "chunk_baselines.json").read_text())}
+            "m": saved,
+            "base": json.loads((out / "chunk_baselines.json").read_text())
+            if (out / "chunk_baselines.json").exists()   # NEW (B2/B3a): stopped runs have none
+            else evaluation.chunk_baseline_metrics(val, stats, root, rot6d)}
+
+
+def stopped_run_fields(run, cfg):
+    """NEW (B2/B3a): a run stopped with Ctrl-C has no end-of-run fields in config.json and no
+    val_metrics.json (and no chunk_baselines.json, recomputed in load_run). Its best check is
+    then read from history.csv: the first minimum of val_action_output_loss = the check whose
+    weights ModelCheckpoint saved (it saves on strict improvement of MONITOR); its metrics come
+    from `train.py --eval-only` (val_metrics_reeval.json, same keys, same best weights).
+    Finished runs: unchanged (val_metrics.json, config's best_epoch)."""
+    import csv
+    out = OUTPUTS / run
+    if cfg.get("best_epoch") is not None:
+        return {**cfg, "metrics_file": "val_metrics.json", "stopped": False}
+    if not (out / "val_metrics_reeval.json").exists():
+        raise SystemExit(f"{run}: stopped run without val_metrics_reeval.json: run train.py --eval-only first")
+    with open(out / "history.csv") as f:
+        rows = list(csv.DictReader(f))
+    val = [float(r["val_action_output_loss"]) for r in rows]
+    best = int(np.argmin(val))   # first minimum
+    return {**cfg, "best_epoch": best + 1, "best_epoch_equiv": float(rows[best]["epochs_seen"]),
+            "metrics_file": "val_metrics_reeval.json", "stopped": True, "checks_run": len(rows)}
 
 
 # --- B: the numbers of one run ---
@@ -230,6 +253,8 @@ def summarise(r, quadrants=None):
     s["image model"] = str(r["cfg"].get("model_type") != "state_only")
     s["split paths / hidden"] = f"{r['cfg'].get('split_paths', False)}/{r['cfg'].get('hidden', 256)}"
     s["best check"] = r["cfg"]["best_epoch"]
+    s["checks run (stopped?)"] = (f"{r['cfg']['checks_run']} stop" if r["cfg"]["stopped"]
+                                  else str(r["cfg"].get("epochs_run")))   # NEW (B2/B3a)
     s["best epochs"] = r["cfg"].get("best_epoch_equiv")
     c = r["cfg"].get("bound")
     if c:

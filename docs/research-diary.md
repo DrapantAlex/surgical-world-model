@@ -2421,3 +2421,75 @@ The run stays CPU-bound (augmentation), so it should take about as long as B2. M
 - Re-evaluated best weights: 1.4436 mm / 0.3807° (B1 1.3934 / 0.3659, K4 1.4046 / 0.3667, M2 1.4415 / 0.3795), × stand-still 0.4602.
 - Reading: with frozen ImageNet features the actor is behind both the from-scratch encoder and the state-only actor at the same point of training. The weights are not converged (stopped by rule), so this is "not better within 60 checks", not a final B2 number, and it has not been run through `look_phase_a` (START/STOP groups, tails).
 - For B3a this makes B1 / K4 the reference to beat. B2 is the frozen-features reference at an earlier stopping point, not a converged one.
+
+### Results: Phase B2 (`star-il-resnet50-frozen-...-val1000-seed0`)
+
+**Stop rule (pre-registered, at check ~20):** stop at check 60 if `val_action_output_loss` is still > 0.44. At check 60 it was 0.4474 (best 0.4464 at check 59, train 0.4158, val / train 1.073), so the run was stopped after 62 checks (Ctrl-C: no `val_metrics.json`; `--eval-only` gave `val_metrics_reeval.json` from the best weights; `look_phase_a` reads stopped runs from that file and their best check from `history.csv`). The weights are not converged: B2's numbers are "not better within 60 checks", not a final B2.
+
+`look_phase_a.py --runs <B1> <B2> <B3a> <K4>` → `outputs/analysis/phase_a/B1_B2_B3a_K4.json` (17,692 val pairs; saved keys reproduced within 1·10⁻⁵ for the image runs, exactly for K4). Changes vs K4.
+
+| | B1 | B2 | B3a | K4 |
+|---|---|---|---|---|
+| mm mean | 1.3934 (−0.8 %) | 1.4436 (+2.8 %) | 1.4307 (+1.9 %) | 1.4046 |
+| mm step 1 / 8 / 16 | 0.071 / 1.307 / 2.772 | 0.102 (+42 %) / 1.360 / 2.832 | 0.090 (+25 %) / 1.349 / 2.816 | 0.072 / 1.317 / 2.803 |
+| deg mean | 0.3659 (−0.2 %) | 0.3807 (+3.8 %) | 0.3830 (+4.4 %) | 0.3667 |
+| deg step 1 / 8 / 16 | 0.0119 / 0.347 / 0.702 | 0.0179 (+56 %) / 0.362 / 0.725 | 0.0194 (+69 %) / 0.363 / 0.732 | 0.0115 / 0.347 / 0.703 |
+| deg step 1 p99 | 0.111 | 0.133 | 0.230 (2.2×) | 0.106 |
+| × stand-still mm / deg | 0.504 / 0.658 | 0.522 / 0.684 | 0.518 / 0.688 | 0.508 / 0.659 |
+| copycat pos / rot | 0.833 / 0.675 | 0.803 / 0.640 | 0.812 / 0.626 | 0.855 / 0.672 |
+| final val L_pos / L_rot | 0.320 / 0.465 | 0.340 (+5 %) / 0.500 (+8 %) | 0.334 (+3 %) / 0.499 (+8 %) | 0.323 / 0.463 |
+| val loss @best (val / train) | 0.4163 (1.038) | 0.4464 (1.073) | 0.4437 (1.054) | 0.4164 (1.045) |
+| best check (epochs) / checks run | 122 (26.6) / 168 | 59 (12.9) / 62 stopped | 10 (2.2) / 20 stopped | 165 (36.0) / 211 |
+
+START / STOP groups (mean error, change vs K4):
+
+| group | B1 mm / deg | B2 mm / deg | B3a mm / deg |
+|---|---|---|---|
+| still → still | −0.5 % / −1.6 % | +1.9 % / +8.1 % | +0.1 % / +3.3 % |
+| START | −0.2 % / +0.3 % | +4.2 % / +5.7 % | +0.9 % / +3.4 % |
+| STOP | −2.2 % / +0.8 % | −0.7 % / +3.6 % | −1.6 % / +2.1 % |
+| moving → moving | −0.8 % / −0.2 % | +3.1 % / +3.1 % | +2.9 % / +4.9 % |
+
+**Features (`check_frozen_backbone`):** B2's backbone is bit-identical to ImageNet (318 variables); its pooled features on 573 val frames: mean 0.64, std 0.82, max 9.8, 4.8 % zeros, no feature always 0.
+
+**Image use (`check_image_use.py`, new; full val pairs, best weights; loss = L1 option C per pair).** Frame t replaced by (b) a frame of a different val episode (fixed seed) or (c) the mean of 4,000 train frames; state, a(t−1) and history unchanged. "Image share" = Σ over the image rows of the first actor Dense layer of mean |w| × the input's std on val, ÷ the same over all inputs except the (zero) language: a rough proxy of how much of the hidden layer's input comes from the image (it ignores correlations and cancellation).
+
+| | (a) real loss | (b) other episode | (c) mean frame | reading (1 %) | image share |
+|---|---|---|---|---|---|
+| B1 | 0.4164 | +2.4 % (mm +3.1 %, deg +1.6 %) | +2.6 % (mm +2.2 %, deg +1.8 %) | used (a little) | 7 % (256 features) |
+| B2 | 0.4465 | +13.7 % (mm +10.6 %, deg +10.5 %) | +34.2 % (mm +23.0 %, deg +34.3 %) | used (heavily) | 74 % (2048 features) |
+| B3a | 0.4438 | +13.4 % (mm +11.6 %, deg +11.8 %) | +6.1 % (mm +6.5 %, deg +4.4 %) | used; other ≫ mean | 33 % (2048 features) |
+
+(a) reproduces each run's saved numbers. Caveat for (c) with ResNet: the mean frame is a blurred image that ImageNet features have never seen, so B2's +34 % partly measures how far out of distribution the frozen features go, not only "no scene".
+
+**In five lines (B2)**
+- **Question:** with good generic visual features, does the image add information to the actor?
+- **Hypothesis: not supported.** ImageNet features did not help: B2 is worse than K4 and B1 (mm +2.8 %, deg +3.8 % vs K4).
+- **Prediction: wrong.** B2 > K4 in mm and deg; at STOP only position is slightly better (−0.7 % mm, within noise) and rotation worse (+3.6 %).
+- **Surprise: "B2 > K4 (more overfitting on 2048 features)".** The actor relies heavily on the features (74 % of its hidden layer's input; +14 % loss with another episode's frame), but val / train is the highest (1.073) and step 1 is 42–56 % worse: the 2048 global appearance features give the actor an easy route that fits train and does not transfer.
+- **Change:** B1 + `--encoder resnet50 --freeze-encoder` (one seed, stopped at check 62 by the pre-registered rule; not converged).
+
+### Results: Phase B3a (`star-il-resnet50-ft01-...-val1000-seed0`)
+
+**Stop rule (added during the run, not pre-registered):** stop when the run memorises: val best ≈ 0.4437 at check 10 (2.2 epochs), then rising (0.446–0.456 over checks 11–20) while train kept falling (0.421 → 0.377 at check 20, below K4's best val 0.416). Stopped after 20 checks (val / train 1.20 at the last check). Final metrics from `--eval-only` of the best weights (check 10). Tables: above.
+
+**Features (`check_frozen_backbone`, fine-tuned mode, best weights):** convolutions changed (106 of 106), BN bit-identical (212 of 212). Pooled features on 573 val frames: mean 0.0096 (ImageNet 0.64), std 0.081, max 4.0, **90.8 % zeros** (ImageNet 4.8 %), **739 of 2048 features always 0** (ImageNet 0). On 4,096 val pairs, 7.6 % of the image inputs have std 0.
+
+Adapted or collapsed? **Adapted into sparse, episode-specific features, not switched off.**
+- Not switched off: removing the scene (mean frame) costs +6.1 % loss, so the remaining ~10 % non-zero features carry information the actor uses.
+- Episode-specific: a frame of the wrong episode costs twice as much (+13.4 %) as no scene. A confident but wrong scene is worse than a neutral one: the actor reads the image partly as "which demonstration is this", the signature of memorisation, and the val curve agrees (best after 2.2 epochs, then rising).
+
+**In five lines (B3a)**
+- **Question:** does adapting the pretrained encoder help the actor?
+- **Hypothesis: not supported** at backbone LR 0.1 × lr on 409 episodes: B3a is worse than K4 (mm +1.9 %, deg +4.4 %) and about equal to B2 (mm −0.9 %, deg +0.6 %).
+- **Prediction: wrong.** B3a > K4; STOP position −1.6 % (within noise), STOP rotation +2.1 %.
+- **Surprise: "B3a > K4 (overfitting from ~24 M trainable parameters on 409 episodes)",** and fast: best after 2.2 epochs; the step-1 rotation tail doubles (p99 0.23° vs 0.11°).
+- **Change:** B2 + backbone trainable (BN frozen), backbone LR = 0.1 × lr (one seed, stopped at check 20 by a rule added during the run).
+
+### Phase B so far (12-11)
+
+- **B1 = K4:** the from-scratch CNN (256 pooled features) is used a little (+2.4–2.6 % loss without the real frame, 7 % of the actor's input) and adds nothing measurable over the state-only actor: what it sees, the kinematics already tell.
+- **B2 > K4 (overfitting):** frozen ImageNet features dominate the actor's input (74 %) and fit train better than they transfer (val / train 1.073).
+- **B3a > K4 (faster memorisation):** fine-tuning turns the features sparse and episode-specific within ~2 epochs; the wrong episode's frame hurts twice as much as no scene.
+- Rotation suffers most with ResNet (final val L_rot +8 % for both), and so does step 1 (+25–69 %): the image disturbs the short-horizon prediction the kinematics already do well.
+- So far no encoder makes the image add information over K4. With imitation alone, a richer image representation mostly adds a way to recognise the demonstration.
