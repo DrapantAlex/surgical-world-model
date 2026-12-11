@@ -14,6 +14,9 @@ from tensorflow.keras import layers
 APPLICATIONS = {
     "efficientnetb0": (keras.applications.EfficientNetB0,
                        keras.applications.efficientnet.preprocess_input),
+    # NEW (B2): ResNet50, "caffe" preprocessing (RGB -> BGR, minus the ImageNet channel means,
+    #   no std); pooling="avg" -> 2048 features
+    "resnet50": (keras.applications.ResNet50, keras.applications.resnet.preprocess_input),
 }
 ENCODERS = ["simple_cnn", *APPLICATIONS]
 

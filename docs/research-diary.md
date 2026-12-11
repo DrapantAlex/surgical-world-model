@@ -2263,3 +2263,104 @@ These already worked unchanged:
   - `look_phase_a` on the smoke run: 51/51 keys exactly reproduced.
 - **Eval-only on `smoke-b1`:** ~10⁻⁷ differences from `val_metrics.json`, and two eval-only runs differ from each other by the same size. With `TF_DETERMINISTIC_OPS=1` two runs are bit-identical. So this is GPU non-determinism (the convolution algorithm chosen per process), not the code path.
 - CLAUDE.md full-option `train.py` smoke: exit 0.
+
+### Results: Phase B1 (`...-wmoff-abs-skipoff-l1-aug-actavg-rot6d-gminmax-histk4-val1000-seed0`)
+
+`look_phase_a.py --runs <M2> <B1> <K4> --labels M2 B1 K4` (each run rebuilt on its own val pairs, 17,692, the same for all three) → `outputs/analysis/phase_a/M2_B1_K4.json`. [M]
+
+**Reproduction note.**
+- K4 reproduced **51/51** saved `chunk/*` / `copycat/*` keys exactly.
+- M2 and B1 reproduced **0/51** exactly, but within 8·10⁻⁷ and 1.4·10⁻⁶ relative. The analysis ran without a pinned GPU, so this is GPU non-determinism (cuDNN algorithm choice per process), as measured before the run (12-10). Earlier, on a pinned GPU, M2 gave 51/51.
+- The recomputed means equal the saved ones (rel diff 0.0000). These differences are far below every effect discussed below. [M]
+
+| (17,692 val pairs) | M2 (old setup) | **B1** | K4 (state-only) | B1 vs K4 | B1 vs M2 |
+|---|---|---|---|---|---|
+| mm mean / step 1 / step 8 / step 16 | 1.4415 / 0.0860 / 1.3600 / 2.8386 | **1.3934 / 0.0706 / 1.3067 / 2.7718** | 1.4046 / 0.0720 / 1.3166 / 2.8033 | −0.8 / −1.9 / −0.8 / −1.1 % | −3.3 / −17.9 / −3.9 / −2.4 % |
+| deg mean / step 1 / step 8 / step 16 | 0.3795 / 0.0151 / 0.3600 / 0.7260 | **0.3659 / 0.0119 / 0.3469 / 0.7024** | 0.3667 / 0.0115 / 0.3472 / 0.7031 | −0.2 / +3.5 / −0.1 / −0.1 % | −3.6 / −21.2 / −3.6 / −3.3 % |
+| × stand-still mm mean / step 1 / step 16 | 0.522 / 0.221 / 0.587 | 0.504 / 0.181 / 0.573 | 0.508 / 0.185 / 0.580 | | |
+| × stand-still deg mean / step 1 / step 16 | 0.682 / 0.170 / 0.739 | 0.658 / 0.134 / 0.715 | 0.659 / 0.130 / 0.716 | | |
+| mm all steps p99 / p99.9 / max | 8.49 / 15.84 / 29.36 | 8.19 / 15.64 / 30.07 | 8.35 / 15.74 / 29.75 | | |
+| mm step 16 p99.9 | 21.14 | 20.50 | 22.57 | −9 % | |
+| deg all steps p99 / p99.9 / max | 4.20 / 7.94 / 13.40 | 4.10 / 7.83 / 13.79 | 4.17 / 7.94 / 14.02 | | |
+| deg step 1 p99.9 / max | 0.882 / 4.45 | 0.642 / 3.35 | 0.623 / 3.05 | worse | much better |
+| copycat pos / rot | 0.848 / 0.669 | 0.833 / 0.675 | 0.855 / 0.672 | | |
+| final val L_pos / L_rot / all | 0.3362 / 0.7891* / 0.5950* | 0.3202 / 0.4645 / 0.4164 | 0.3231 / 0.4631 / 0.4164 | −0.9 / +0.3 / **0.0 %** | L_pos −4.8 % |
+| train / val loss at the best check (val ÷ train) | 0.560 / 0.595 (1.063)* | 0.401 / 0.416 (1.038) | 0.399 / 0.416 (1.045) | | |
+| best check (epochs) | 146 (31.9) | 122 (26.6) | 165 (36.0) | | |
+
+\* M2 is a quaternion run. Its L_rot, total loss and train/val losses are in quaternion option-C units and are not comparable with B1 / K4. Its L_pos is comparable: position is the same in both, and option C does not depend on the norm.
+
+**START/STOP groups** (A5's masks). B1 vs K4, mm / deg; × stand-still mm at step 16:
+
+| Quadrant (pairs) | mean | step 16 | × ss mm step 16 (K4 → B1) |
+|---|---|---|---|
+| still→still (7,288) | −0.5 / −1.6 % | −1.7 / −1.8 % | 1.030 → 1.012 |
+| START (1,558) | −0.2 / +0.3 % | +0.2 / +0.7 % | 0.667 → 0.668 |
+| **STOP** (1,558) | **−2.2** / +0.8 % | **−3.7** / +1.0 % | **1.033 → 0.995** |
+| moving→moving (7,288) | −0.8 / −0.2 % | −1.0 / −0.1 % | 0.489 → 0.484 |
+
+**In five lines**
+
+- **The hypothesis is not supported overall.** With the Phase A setup, the image adds nothing measurable. The final val loss is identical (0.4164 vs 0.4164), and the means are within R0's seed spread (−0.8 % mm vs 0.9 %, −0.2 % deg vs 0.3 %); rotation at step 1 is even 3.5 % worse. [M]
+- **The prediction holds only for position at STOP, as a one-seed hint.** STOP is where B1 gains most (−2.2 % mm mean, −3.7 % at step 16), and B1 is the first model below stand-still there at step 16 (× ss 0.995 vs 1.033). Rotation at STOP is slightly worse, and it is one subgroup of 1,558 pairs with one seed. [M]
+- **The outcome is the pre-registered surprise "B1 ≈ K4 → B2".** The "more memorisation" branch is ruled out: B1 overfits slightly less (val ÷ train 1.038 vs 1.045) and peaks earlier (27 vs 36 epochs). [M]
+- **The Phase A setup transfers to the image model:** B1 vs M2 −3.3 % mm, −3.6 % deg, −18 % / −21 % at step 1, much smaller step-1 rotation tails (max 4.45 → 3.35°), L_pos −4.8 %. [M]
+- **Observation, M2 ≈ N1 and B1 ≈ K4.** M2 (1.4415 mm / 0.3795°) sits on N1 (1.4431 / 0.3787), and B1 sits on K4. N1 differs from M2 in rot6d and the norm, so the pairing is approximate. At both setups, the image model lands on the state-only actor of a similar setup: the from-scratch CNN trained by imitation alone adds no information over the state. [M] One reason may be that 409 demonstrations are too few for imitation alone to learn useful visual features. [H]
+
+**Decision (12-11):** B1 answers the question negatively for a from-scratch encoder. **Next: B2 = B1's exact setup with a pretrained, frozen Keras Applications encoder (ResNet50 first)**, WM still off, augmentation kept, the backbone's global average pooling for the actor. It tests whether the from-scratch encoder was the bottleneck. The WM question stays separate (Phase C). No seeds yet.
+
+### Phase B2: pretrained frozen encoder (plan, decided 2026-12-11)
+
+**Run** = B1's exact setup (Phase A's K4 actor setup + image, R1-C + L1, WM off through weights 0, `--augment`, `--state-skip`, seed 0) with the from-scratch CNN replaced by **ResNet50, ImageNet weights, frozen** (`--encoder resnet50 --freeze-encoder`). Compared with B1 and K4.
+
+**My five lines** (written before the run)
+
+| | |
+|---|---|
+| Question | With good generic visual features, does the image add information to the actor? |
+| Hypothesis | B1's encoder learned nothing beyond the state because 409 episodes of imitation are too few; ImageNet features already encode the scene. |
+| Prediction | B2 < K4 in mm and deg, with the largest gain at STOP. |
+| Surprise | B2 ≈ K4 (the endoscope scene isn't captured by ImageNet features, or the actor can't use them) or B2 > K4 (more overfitting on 2048 features). |
+| Change | B1 + `--encoder resnet50 --freeze-encoder` (`--actor-img avg` dropped: see below). |
+
+**The encoder.**
+- **Code:** one line in `models/encoders.py` registers ResNet50; the existing `keras_application` does the rest.
+- **Preprocessing (inside the encoder):** the pipeline still gives frames in [0, 1], and augmentation acts there, as in B1. Then `Rescaling(255)` → ResNet50's `preprocess_input` ("caffe" mode: RGB → BGR, minus the ImageNet channel means 103.9 / 116.8 / 123.7, no std division), the preprocessing the weights were trained with.
+- **BatchNorm frozen three ways:** `backbone.trainable = False`, every BN layer non-trainable, and the backbone called with `training=False`. So BN always uses ImageNet's moving statistics and never updates them.
+- **Features:** the 7×7×2048 map is average-pooled to **2048** features (`pooling="avg"`).
+- **`actor_img: flat` in B2's `config.json` means these 2048 pooled backbone features.** `--actor-img avg` (M2's pooling of the CNN map) is refused for backbones, because they are already pooled. So "flat" here is a global-average-pooled vector, not a flattened map.
+
+| | K4 | B1 | **B2** |
+|---|---|---|---|
+| actor input | 85 | 853 (256 img + 512 lang + 85) | **2645** (2048 img + 512 lang + 85) |
+| actor parameters (Dense 256 + R1-C head) | 59,024 | 255,632 | **714,384** (677,376 + 37,008) |
+| model total / trainable | 59,024 / 59,024 | 59,268,891 / 59,268,891 | **52,125,019 / 28,537,307** |
+| encoder | — | simple_cnn, trained | ResNet50, 23,587,712 frozen (0 trainable) |
+
+Of B2's 28.5 M trainable parameters, about 27.8 M are the WM branch at weight 0: no gradient, never changed. Only the actor (714 k) learns.
+
+**Raw features (decided 12-11, option a).** The pooled features enter the actor unnormalised.
+- **Stop rule:** if the val features had std > 10 or max > 50, I would stop before launching, and the fix would be a fixed standardisation from train statistics, recorded as a second change.
+- **Measured** (`check_frozen_backbone.py`, 573 val frames of the smoke): mean 0.639, std 0.818, max 9.81, 4.8 % exact zeros, no feature always 0. Per-feature std min / median / max 0.0035 / 0.196 / 2.24; per-feature mean up to 6.5.
+- **Rule: pass.** The features are non-negative (after ReLU), on a scale close to the state inputs. [M]
+
+**No feature caching.** Augmentation is kept, so every training batch goes through ResNet50.
+
+**Confounds.**
+- The actor's capacity: 714 k vs B1's 256 k parameters, 12× K4.
+- A smaller Glorot initialisation of the actor's hidden layer (fan_in 2645).
+- One seed.
+
+**Checks before the run** [M]:
+- `check_eval_unchanged compare pre-refactor` → **UNCHANGED**.
+- B2 smoke (`smoke-b2`: B1's flags without `--actor-img avg`, + `--encoder resnet50 --freeze-encoder`; 2 episodes):
+  - exit 0, untrained actor = a_n(t−1) exactly;
+  - 52,125,019 parameters (28,537,307 trainable), as predicted from the in-memory build;
+  - the ImageNet weights downloaded (Keras's public storage, notop file).
+- `check_frozen_backbone.py --run smoke-b2`, all OK:
+  - the `preprocess_input` layer = `preprocess_input(frames × 255)` bit for bit (range −123.7 … 151.1);
+  - 0 trainable backbone variables;
+  - all **318** backbone variables (106 BN moving mean / variance) in `best.weights.h5` bit-identical to ImageNet after training.
+- `look_phase_a` on the smoke run: saved keys reproduced within 4·10⁻⁵ relative. Two runs of the same analysis differ from each other by the same amount (every reported number within 1.5·10⁻⁴; largest on single-pair tails). So ResNet's evaluation on the GPU is not bit-reproducible (TF32 non-determinism over ~50 convolutions), but the noise is far below the effects compared.
+- CLAUDE.md full-option `train.py` smoke: exit 0.
+- **Time per batch.** Steady state (200 training batches, batch 32, augmentation on, same GPU, B1's smoke model vs B2's): B2 130–149 ms vs B1 134 ms. Smoke checks of 1000 batches: B2 172.7 s vs B1 144.3 s (1.2×). Both were measured under heavy machine load (load average ~76). The bottleneck is the CPU input pipeline (augmentation), not the frozen ResNet. Expected: B2 ≈ 1.0–1.2× B1, i.e. ~70–80 s per check at B1's conditions (B1: 66.5 s median, 168 checks, 194 min).
