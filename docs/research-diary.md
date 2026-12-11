@@ -2413,5 +2413,11 @@ The run stays CPU-bound (augmentation), so it should take about as long as B2. M
 - One seed.
 - +23.5 M trainable parameters (52.0 M in total, of which 27.8 M are the unused WM branch).
 - The per-group learning rate is a second difference from "plain" fine-tuning, but it is fixed by design (ACT's 1/10), not tuned.
-- B2 may still be running when B3a starts: this shares the CPU, so it slows both runs, but doesn't change their numbers.
-- B2's status at B3a's start: to fill in.
+- B2 does not run alongside: it was stopped before B3a's launch (below).
+
+**B2's status at B3a's start: stopped by the pre-set rule (12-11).**
+- The stop rule (set at check ~20): stop at check 60 if `val_action_output_loss` is still > 0.44. At check 60 it was 0.4474, so the run was stopped manually after 62 checks (≈ 77 min, 74.6 s per check median, 09:09–10:31). There is no `val_metrics.json` or end-of-run config fields; `val_metrics_reeval.json` is the `--eval-only` of its best weights.
+- Best check 59: val loss 0.4464, vs B1 0.4239 at the same check (B1's final best 0.4163 at check 122; K4 0.4164).
+- Re-evaluated best weights: 1.4436 mm / 0.3807° (B1 1.3934 / 0.3659, K4 1.4046 / 0.3667, M2 1.4415 / 0.3795), × stand-still 0.4602.
+- Reading: with frozen ImageNet features the actor is behind both the from-scratch encoder and the state-only actor at the same point of training. The weights are not converged (stopped by rule), so this is "not better within 60 checks", not a final B2 number, and it has not been run through `look_phase_a` (START/STOP groups, tails).
+- For B3a this makes B1 / K4 the reference to beat. B2 is the frozen-features reference at an earlier stopping point, not a converged one.
