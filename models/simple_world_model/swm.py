@@ -216,7 +216,7 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
         name="next_image_output")(dec)
 
     # --- E: NEW (C2) future-state heads, one per state group ---
-    # Each: Dense(128, relu) on the WM features -> zero-initialised Dense(k x d_g) (the change in
+    # Each: Dense(128, relu) on the heads' features -> zero-initialised Dense(k x d_g) (the change in
     # option-C units) -> (k, d_g) -> ÷F_s (FixedScale, no weights) -> + s_n(t) of the group
     # repeated k times. So the untrained head is copy (s_n(t) at every step) exactly.
     # Built AFTER the decoder, every layer named, the hidden Dense with its own seeded Glorot and
@@ -226,12 +226,25 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
     if state_chunk is not None:
         F_s = np.asarray(state_chunk["factor"], np.float32)
         k = F_s.shape[0]
+        # NEW (C2, dead-ReLU fix): the heads read [pooled image | s(t) | a(t) | history], not the
+        #   WM features (fan-in ~50,800, mostly the flat map: C2-0 found every hidden unit dead
+        #   within ~100 steps). The pooled image is the actor's avg tensor when it exists, else
+        #   the backbone's pooled output, else a named average of the encoder map. Named layers
+        #   only: nothing else is renamed or re-initialised.
+        if actor_img == "avg" or encoder != "simple_cnn":
+            pooled = img_for_actor   # actor_avg: 256; a backbone: already pooled
+        else:
+            C = encoded_img.shape[-1] // (feat_h * feat_w)
+            pooled = layers.GlobalAveragePooling2D(name="future_gap")(
+                layers.Reshape((feat_h, feat_w, C), name="future_map")(encoded_img))
+        future_features = layers.Concatenate(name="future_features")(
+            [pooled, state_input, action_input] + history)
         for gi, (name, dims) in enumerate(state_chunk["outputs"]):
             if list(dims) != list(range(dims[0], dims[-1] + 1)):
                 raise ValueError(f"state group {name}: dims {dims} are not contiguous")
             h = layers.Dense(128, activation="relu", name=f"{name}_hidden",
                              kernel_initializer=keras.initializers.GlorotUniform(
-                                 seed=init_seed + 3000 + gi))(wm_features)
+                                 seed=init_seed + 3000 + gi))(future_features)
             d = layers.Dense(k * len(dims), kernel_initializer="zeros", bias_initializer="zeros",
                              name=f"{name}_change")(h)
             d = layers.Reshape((k, len(dims)), name=f"{name}_change_steps")(d)

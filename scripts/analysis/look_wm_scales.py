@@ -166,8 +166,24 @@ def reference_lines(val, stats, keep_ranges, loss_name):
 
 
 # --- C: the two loops ---
-def run_loop(model, losses, groups, train_ds, steps, encoder_learns):
-    """steps optimiser steps; returns the per-step encoder norms (actor, state, image)."""
+def unit_layers(model):
+    """NEW (C2-0): the ReLU layers whose dead units we count: the future heads' hidden Dense
+    and the decoder's latent (when present)."""
+    return [l.name for l in model.layers if l.name.endswith("_hidden") or l.name == "latent"]
+
+
+def active_units(model, names, x):
+    """NEW (C2-0): per layer, the number of units > 0 for at least one pair of the batch x."""
+    sub = keras.Model(model.inputs, [model.get_layer(n).output for n in names])
+    outs = sub(x, training=False)
+    outs = outs if isinstance(outs, (list, tuple)) else [outs]
+    return {short(n): int(np.sum(np.any(np.asarray(o) > 0, axis=0))) for n, o in zip(names, outs)}
+
+
+def run_loop(model, losses, groups, train_ds, steps, encoder_learns, probe=None):
+    """steps optimiser steps; returns the per-step encoder norms (actor, state, image).
+    NEW (C2-0) probe = a val batch x: active units of unit_layers() after 0, 5, 20, 100 and
+    `steps` steps -> also returned, as {step: {layer: count}}."""
     opt = keras.optimizers.Adam(learning_rate=3e-4)
     trained = (groups["encoder"] + groups["actor"] if encoder_learns else []) + groups["wm"]
     enc, n_enc = groups["encoder"], len(groups["encoder"])
@@ -191,11 +207,17 @@ def run_loop(model, losses, groups, train_ds, steps, encoder_learns):
         norms = [tf.sqrt(tf.add_n([tf.reduce_sum(tf.square(g)) for g in gs])) for gs in ge]
         return tf.stack(norms), tf.stack([L[h] for h in heads])
 
-    trace = []
+    trace, units = [], {}
+    names = unit_layers(model) if probe is not None else []
+    at = {0, 5, 20, 100, steps}
     for k, (x, y) in enumerate(train_ds.take(steps)):
+        if k in at and names:
+            units[k] = active_units(model, names, probe)
         norms, L = step(x, y)
         trace.append(np.concatenate([norms.numpy(), L.numpy()]))
-    return np.array(trace)   # (steps, 2 x heads): ||g_h|| per head, then L_h per head
+    if steps in at and names:
+        units[steps] = active_units(model, names, probe)
+    return np.array(trace), units   # trace (steps, 2 x heads): ||g_h|| per head, then L_h per head
 
 def windows(trace, steps, heads):
     """Medians over windows of steps; heads in the model's output order (actor first)."""
@@ -259,7 +281,8 @@ def main():
     print(json.dumps(result["lines"], indent=1))
 
     # B1 (C0): both points with the loops; another run with --steps 0: its best weights only
-    modes = ("fresh", "b1") if args.run == B1 else ("best",)
+    # NEW (C2-0): with --state-chunk any run gets both loops (its best weights = "best")
+    modes = ("fresh", "b1") if args.run == B1 else (("fresh", "best") if args.state_chunk else ("best",))
     for mode in modes:
         keras.utils.set_random_seed(cfg["seed"])   # seed 0, as B1 (fresh: its kind of start)
         model = build_model(cfg, stats)
@@ -286,8 +309,11 @@ def main():
             if when == "end":
                 ds = make_dataset(train, cfg["batch_size"], shuffle=True, seed=cfg["seed"],
                                   repeat=True, augment=cfg["augment"])
-                trace = run_loop(model, losses, groups, ds, args.steps, mode == "fresh")
+                trace, units = run_loop(model, losses, groups, ds, args.steps, mode == "fresh",
+                                        probe=grad_batches[0][0])
                 res["during"] = windows(trace, args.steps, model.output_names)
+                res["active_units"] = units   # NEW (C2-0)
+                print(mode, "active units", json.dumps(units))
             pt = {"loss": val_losses(model, losses, val),
                   "push": encoder_push(model, losses, groups["encoder"], grad_batches)}
             pt["weights"] = weights(pt)

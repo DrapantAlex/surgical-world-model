@@ -2842,3 +2842,43 @@ The orange step of the C1 decision tree. Code: `--history-dropout p` (`train.py`
 | Change | `--history-dropout 0.3` (vs C1; control vs B1). |
 
 Confounds: one seed; R0's seed spread (≈ 0.9 % mm, 0.3 % deg) applies to each of the four terms of the interaction, so |interaction| must clearly exceed it. **On hold:** C1b found no overlap (the image's effect depends on the history), which weakens the premise; see the C1b decision.
+
+### Phase C2: dead-ReLU fix, C2-0 again, weights (decided 2026-12-12)
+
+**Fix (`swm.py` section E):** each future-state head's hidden Dense(128) reads `future_features` = [pooled image (256, the actor's `avg` tensor) | s(t) | a(t) | history] = 341 numbers, instead of the WM features (≈ 50,800, mostly the flat map). The rest of the head is unchanged (zero-initialised change ÷ F_s + s(t)); the new layers are named and weightless, so nothing else is renamed or re-initialised. Checks: `check_eval_unchanged` UNCHANGED; C2 smoke (C1's flags + both heads) exit 0, untrained heads = s_n(t) and actor = a_n(t−1) exactly; `check_state_chunk` ALL OK; CLAUDE.md smoke exit 0. [M]
+
+**C2-0 again** (`look_wm_scales --run <C1> --state-chunk 16 --label c2-0-fix`; 40 / 8 episodes, 500 steps; modes fresh and from C1's best weights; only the actor moves the encoder) → `outputs/analysis/wm_scales/c2-0-fix.json`. `look_wm_scales` now counts live ReLU units (> 0 for at least one pair of a fixed val batch) at steps 0 / 5 / 20 / 100 / 500. [M]
+
+| live units (of 128) | 0 | 5 | 20 | 100 | 500 |
+|---|---|---|---|---|---|
+| KUKA head, fresh / from C1 | 114 / 115 | 113 / 114 | 112 / 112 | 121 / 102 | **124 / 99** |
+| endo360 head, fresh / from C1 | 115 / 114 | 115 / 114 | 115 / 113 | 106 / 115 | **117 / 122** |
+| before the fix (fresh, endo360 / KUKA) | 127 / 127 | 29 / 122 | 1 / 70 | 0 / 5 | – |
+| decoder `latent` (of 512), fresh / from C1 | 457 / 157 | 454 / 157 | 362 / 157 | 236 / 155 | 112 / 158 |
+
+| val L1 | copy | constant velocity | fresh, end | from C1, end |
+|---|---|---|---|---|
+| KUKA head | 0.398 | 0.214 | 0.222 | 0.223 |
+| endo360 head | 4.305 | 5.93 | **4.07** (−5.4 %) | **4.02** (−6.6 %) |
+
+| push ÷ actor at weight 1 | fresh: val mean / per batch (401–500) | from C1: val mean / per batch | cos with the actor (fresh / C1) |
+|---|---|---|---|
+| KUKA | 0.93 / 1.66 | 0.54 / 0.20 | +0.25 / +0.09 |
+| endo360 | 13.4 / 6.1 | 2.6 / 0.85 | −0.03 / +0.01 |
+| image (weight 1.0) | 0.45 / 0.10 | 0.09 / 0.03 | −0.31 / −0.10 |
+
+- **The fix works:** the heads keep ≥ 99 of 128 units and both learn; endo360 beats copy (no simple rule does), KUKA reaches about constant velocity in 500 steps. [M]
+- **endo360 at weight 1 would dominate the encoder** (3–13× the actor's push); its loss stays high (noisy, quantised, bursty), so its gradient will not shrink as the image head's did in C1. [M for the push; the "will not shrink" is H]
+- The decoder's `latent` loses most of its units in the fresh loop (457 → 112), by the same mechanism (it reads the same ≈ 50,800 features). Not the C2 question; a possible reason the image head stays at ≈ 3.7× copy. [M for the counts; the reason is H]
+
+**Weights (decision):** KUKA 0.5, endo360 0.05: each head's push between ≈ 0.1 and 0.7 × the actor's in both measurements (KUKA 0.47 fresh / 0.27 from C1; endo360 0.67 / 0.13). Image weight 1.0 and state weight 0, as C1 (decision 8: C1 was orange, so C2 = C1 + the heads).
+
+| | |
+|---|---|
+| Question | Does predicting the 16-step future state (KUKA and endo360) through the shared encoder make the encoder useful to the actor? |
+| Hypothesis | endo360's future cannot be copied or extrapolated, and KUKA's needs the start and stop of motions: to predict them, the encoder must represent the task phase, which the actor can use at START / STOP. |
+| Prediction | C2 < C1 and < K4 in mm and deg, most at START and STOP. The heads beat their lines on val (endo360 < copy 4.31; KUKA < constant velocity 0.214). In the C1b 2×2, C2's image penalty without history > C1's (+1.4 %): the image carries phase information of its own. |
+| Surprise | Heads learn, actor ≈ C1 (the phase information does not reach the actor); endo360 ≈ copy (target too noisy); actor worse than C1 (red A: the heads dominate the encoder). |
+| Change | C1 + `--state-chunk 16 --w-state-groups kuka_joint_pos=0.5,endo360_joint_pos=0.05`. |
+
+Stop rule as C1: at check 60, `val_action_output_loss` > 0.44 → stop; and the memorisation signs (val rising for 10 checks while train falls below K4's best val, 0.416). Confounds: one seed; the heads' hidden layers are new weights (seeded, the rest of the initial weights as C1). Runs in parallel with C1-drop (C1 + drop, B1 + drop): three runs share the CPU (augmentation), so each may be slower than C1's 221 min.
