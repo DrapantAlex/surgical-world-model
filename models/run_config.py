@@ -29,6 +29,10 @@ from models.state_only import offset_group_loss, offset_loss
 LOSS_WEIGHTS = {"action_output": 1.0, "next_state_output": 1.0, "next_image_output": 0.1}
 DELTA_FLOOR_C = 0.25   # --state-delta: scale = max(median|Δ|, DELTA_FLOOR_C * mean|Δ|) per dim
 CHUNK_FLOOR_C = 0.25   # --chunk: scale = max(median, CHUNK_FLOOR_C * mean) of each group's offset norm
+# NEW (C2): --state-chunk uses the same rule and floor for the future-state offsets, and L1 on
+#   them for every group, whatever the actor's --loss (decided 12-11: robust to endo360's bursts
+#   and glitches; for a mostly still signal its optimum is "no move")
+STATE_CHUNK_LOSS = "l1"
 # --loss -> (compiled loss class, element-wise function with a mean over the last axis); huber =
 # the actor loss of every run before experiment 3. Moved here from scripts/train_state_only.py
 # (Phase 2), unchanged: scripts/train.py and build_model need it too.
@@ -76,10 +80,18 @@ def episodes_for(split, max_episodes, root):
     return None if max_episodes is None else data.get_split_episodes(split, root)[:max_episodes]
 
 def loss_weights(cfg):
-    """Runs saved before --w-next-state / --w-next-image used the LOSS_WEIGHTS defaults."""
-    return {"action_output": LOSS_WEIGHTS["action_output"],
-            "next_state_output": cfg.get("w_next_state", LOSS_WEIGHTS["next_state_output"]),
-            "next_image_output": cfg.get("w_next_image", LOSS_WEIGHTS["next_image_output"])}
+    """Runs saved before --w-next-state / --w-next-image used the LOSS_WEIGHTS defaults.
+    NEW (C2): + one weight per future-state head (--w-state-groups, keyed by state group)."""
+    w = {"action_output": LOSS_WEIGHTS["action_output"],
+         "next_state_output": cfg.get("w_next_state", LOSS_WEIGHTS["next_state_output"]),
+         "next_image_output": cfg.get("w_next_image", LOSS_WEIGHTS["next_image_output"])}
+    if run_state_chunk(cfg):
+        w.update({data.future_output_name(g): v for g, v in cfg["w_state_groups"].items()})
+    return w
+
+def run_state_chunk(cfg):
+    """NEW (C2): k of the future-state heads (--state-chunk); runs saved before it: None (off)."""
+    return cfg.get("state_chunk")
 
 def delta_factor(cfg, stats):
     """E7 runs: k = scale / std (see data.state_delta_factor); None for runs without
@@ -179,11 +191,19 @@ def build_model(cfg, stats):
                                     wm_mixer_blocks=cfg.get("wm_mixer_blocks", 0),   # 1c; older runs: 0
                                     history_dim=(state_dim + action_dim) * run_history_steps(cfg) if run_history(cfg) else 0,
                                     absolute=absolute, chunk_factor=F,   # NEW (Phase 2)
-                                    actor_img=run_actor_img(cfg))        # NEW (M2)
+                                    actor_img=run_actor_img(cfg),        # NEW (M2)
+                                    state_chunk=None if not run_state_chunk(cfg) else
+                                    {"factor": data.state_chunk_factor(stats),   # NEW (C2)
+                                     "outputs": data.state_chunk_outputs(stats)})
+    losses = {"action_output": action_loss,   # NEW (Phase 2): was keras.losses.Huber()
+              "next_state_output": "mse" if factor is None else scaled_huber(factor),
+              "next_image_output": "mse"}
+    if run_state_chunk(cfg):   # NEW (C2): L1 on (ŝ - s) * F_s per group, s_n(t) cancels
+        F_s = data.state_chunk_factor(stats)
+        for name, dims in data.state_chunk_outputs(stats):
+            losses[name] = offset_loss(F_s[:, dims], LOSSES[STATE_CHUNK_LOSS][1])
     model.compile(optimizer=make_optimizer(cfg, model),   # NEW (B3a): was Adam(lr) inline
-                  loss={"action_output": action_loss,   # NEW (Phase 2): was keras.losses.Huber()
-                        "next_state_output": "mse" if factor is None else scaled_huber(factor),
-                        "next_image_output": "mse"},
+                  loss=losses,
                   loss_weights=loss_weights(cfg),
                   # metrics only (no gradient): the exact per-pair actor Huber and image MSE (Keras
                   # logs the LOSS as an unweighted mean of batch means, see standstill_huber;
@@ -247,7 +267,7 @@ def save_json(obj, path):
 # --- E: setting up a new run: its statistics and its evaluation schedule ---
 # Moved here from scripts/train.py on 2026-11-23 (shared with scripts/train_state_only.py), unchanged.
 def prepare_stats(root, out, canonical_quaternion=False, keep_ranges_path=None, chunk=None,
-                  history=False, state_delta=False, rot6d=False, norm="zscore"):
+                  history=False, state_delta=False, rot6d=False, norm="zscore", state_chunk=None):
     """The run's training-only statistics, saved in the run folder `out`; never the test split.
     compute_norm_stats raises if the train split is incomplete: no fallback here.
     Returns (stats, quat_ref, keep_ranges, keep_hash); quat_ref / keep_ranges / keep_hash are
@@ -280,6 +300,10 @@ def prepare_stats(root, out, canonical_quaternion=False, keep_ranges_path=None, 
     if chunk:   # E8: option-C chunk scale from the full train split, like the norm stats
         stats["action_chunk"] = data.compute_chunk_scale(train_eps, root, quat_ref, chunk,
                                                          CHUNK_FLOOR_C, keep_ranges, rot6d)
+    if state_chunk:   # NEW (C2): future-state scale from the full train split, raw units
+        stats["state_chunk"] = data.compute_state_chunk_scale(train_eps, root, quat_ref,
+                                                              state_chunk, CHUNK_FLOOR_C,
+                                                              keep_ranges)
     if history:   # history: per-dim std of h(t) over the full train split's pairs
         stats["history_scale"] = data.compute_history_scale(train_eps, root, stats, quat_ref,
                                                             chunk, keep_ranges, rot6d)

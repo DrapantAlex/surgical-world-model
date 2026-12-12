@@ -27,12 +27,16 @@ def evaluate(model, val, stats, batch_size, root, factor=None, keep_ranges=None,
     glitch_thr (glitch_thresholds of the train split): adds the per-group state report.
     NEW (B1) rot6d: the action names of the 6D representation (the split's own)."""
     pred_action, true_action, pred_state, image = [], [], [], metrics.ImageMSE()
+    future = {name: [] for name, _ in val.get("state_chunk_outputs", [])}   # NEW (C2)
     for inputs, targets in make_dataset(val, batch_size, shuffle=False):
-        a, s, img = model(inputs, training=False)
-        pred_action.append(a.numpy())
+        # NEW (C2): outputs by name (was a, s, img = model(...): exactly three outputs)
+        out = dict(zip(model.output_names, model(inputs, training=False)))
+        pred_action.append(out["action_output"].numpy())
         true_action.append(targets["action_output"].numpy())
-        pred_state.append(s.numpy())
-        image.update(img.numpy(), targets["next_image_output"].numpy())
+        pred_state.append(out["next_state_output"].numpy())
+        image.update(out["next_image_output"].numpy(), targets["next_image_output"].numpy())
+        for name in future:
+            future[name].append(out[name].numpy())
     t = val["pair_index"]
     physical = metrics.has_tissue_lift_layout(root)   # else core metrics only, no "extra/"
     state_names, action_names = data.feature_names(root, rot6d)   # NEW (B1): rot6d
@@ -58,6 +62,9 @@ def evaluate(model, val, stats, batch_size, root, factor=None, keep_ranges=None,
         m.update(metrics.state_delta_metrics(np.concatenate(pred_state), val["states"][t],
                                              val["states"][t + 1], factor))
     m.update(metrics.next_image_metrics(image))
+    if future:   # NEW (C2): the future-state heads, per group and horizon, with copy / constvel
+        m.update(metrics.state_chunk_metrics({k: np.concatenate(v) for k, v in future.items()},
+                                             val, stats, data.prev_in_window(val, keep_ranges)))
     return m
 
 def chunk_baseline_metrics(val, stats, root, rot6d=False):

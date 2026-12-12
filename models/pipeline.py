@@ -25,11 +25,15 @@ def make_dataset(split, batch_size, shuffle=False, seed=0, repeat=False, augment
     number); False: the pipeline below exactly as before."""
     pair_index = split["pair_index"].astype(np.int64)
     input_keys = tuple(get_pairs(split, pair_index[:1])[0])   # in get_pairs' order
+    # NEW (C2): the target keys too (were TARGET_KEYS, the three fixed ones): TARGET_KEYS first,
+    #   then any future-state heads' targets, in get_pairs' order (= the model's output order)
+    extra = tuple(k for k in get_pairs(split, pair_index[:1])[1] if k not in TARGET_KEYS)
+    target_keys = TARGET_KEYS + extra
 
     # --- A: one batch in NumPy (reuses get_pairs) ---
     def numpy_batch(t):
         inputs, targets = get_pairs(split, t)
-        return tuple(inputs[k] for k in input_keys) + tuple(targets[k] for k in TARGET_KEYS)
+        return tuple(inputs[k] for k in input_keys) + tuple(targets[k] for k in target_keys)
 
     # shapes of every array, read from one real example (None = batch size)
     example = numpy_batch(pair_index[:1])
@@ -41,7 +45,7 @@ def make_dataset(split, batch_size, shuffle=False, seed=0, repeat=False, augment
         for a, shape in zip(arrays, shapes):
             a.set_shape(shape)
         n = len(input_keys)
-        return dict(zip(input_keys, arrays[:n])), dict(zip(TARGET_KEYS, arrays[n:]))
+        return dict(zip(input_keys, arrays[:n])), dict(zip(target_keys, arrays[n:]))
 
     # --- C: indices -> shuffle -> batch -> load -> prefetch ---
     ds = tf.data.Dataset.from_tensor_slices(pair_index)

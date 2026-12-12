@@ -320,6 +320,56 @@ def compute_chunk_scale(episodes, root=ROOT, quat_ref=None, k=16, floor_c=0.25, 
                          f"{np.argwhere(scale <= 0).tolist()}")
     return {"k": k, "anchor": "t-1", "groups": groups, "scale": scale.tolist(), "floor_c": floor_c}
 
+def compute_state_chunk_scale(episodes, root=ROOT, quat_ref=None, k=16, floor_c=0.25,
+                              keep_ranges=None):
+    """NEW (C2): scale of the future-state offsets o_i = s(t+i) - s(t), i = 1..k, from the given
+    (training) episodes, raw units, by compute_chunk_scale's rule: one number per step and state
+    group (state_groups), the group norm ||o_i,g||, scale = max(median, floor_c x mean). Valid t:
+    s(t) and s(t+k) in the kept rows (0 <= t <= T-1-k). A group that is still most of the time
+    (STAR-IL endo360: median 0 up to i = 8) gets floor_c x mean. Saved in norm_stats.json as
+    "state_chunk"."""
+    named = state_groups(feature_names(root)[0])
+    groups = list(named.values())
+    norms = []                                       # per episode: (n_t, k, n_groups)
+    for ep in episodes:
+        s = load_kept_table(ep, root, quat_ref, keep_ranges)[0].astype(np.float64)
+        T = len(s)
+        if T < k + 1:
+            continue                                 # too short for one chunk
+        t = np.arange(0, T - k)
+        offsets = s[t[:, None] + np.arange(1, k + 1)] - s[t][:, None]   # (n_t, k, state_dim)
+        norms.append(np.stack([np.linalg.norm(offsets[..., g], axis=-1) for g in groups], -1))
+    norms = np.concatenate(norms)
+    scale = np.maximum(np.median(norms, axis=0), floor_c * norms.mean(axis=0))   # (k, n_groups)
+    if (scale <= 0).any():
+        raise ValueError(f"state chunk steps/groups that never move in the train split: "
+                         f"{np.argwhere(scale <= 0).tolist()}")
+    return {"k": k, "anchor": "t", "names": list(named), "groups": groups,
+            "scale": scale.tolist(), "floor_c": floor_c}
+
+def future_output_name(group):
+    """NEW (C2): the future-state head's output name of a state group, e.g. "kuka_joint_pos" ->
+    "future_kuka_joint_pos" (every non [A-Za-z0-9_] character as "_": a Keras layer name)."""
+    return "future_" + re.sub(r"[^A-Za-z0-9_]", "_", group)
+
+def state_chunk_outputs(stats):
+    """NEW (C2): [(output name, state dims)] of the future-state heads, one per state group:
+    "future_" + the group name with every non [A-Za-z0-9_] character as "_" (a Keras layer
+    name), e.g. "future_kuka_joint_pos". Shared by the model, the loss and get_pairs."""
+    c = stats["state_chunk"]
+    return [(future_output_name(n), list(dims)) for n, dims in zip(c["names"], c["groups"])]
+
+def state_chunk_factor(stats):
+    """NEW (C2): F_s[i, d] = divisor_d / scale[i, group(d)], shape (k, state_dim), as
+    chunk_factor: (s_n(t+i) - s_n(t)) * F_s = o_i / scale (the offset cancels, the divisor
+    against F_s)."""
+    c = stats["state_chunk"]
+    per_dim = np.empty((c["k"], len(stats["observation.state"]["divisor"])), np.float32)
+    for g, dims in enumerate(c["groups"]):
+        per_dim[:, dims] = np.asarray(c["scale"], np.float32)[:, g:g + 1]
+    divisor = np.asarray(stats["observation.state"]["divisor"], np.float32)
+    return (divisor + 1e-8) / per_dim
+
 def chunk_scale_per_dim(stats):
     """scale[i, group(d)] spread over the dims of each group, shape (k, action_dim), raw units."""
     c = stats["action_chunk"]
@@ -648,7 +698,8 @@ def cached_frames(split, episodes, camera=CAMERA, size=IMG_SIZE, root=ROOT, cach
 # --- F: many episodes (a whole split) ---
 def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episodes=None,
                use_cache=True, cache_dir=CACHE_DIR, quat_ref=None, with_frames=True, chunk=None,
-               keep_ranges=None, history=False, absolute=False, rot6d=False, history_steps=1):
+               keep_ranges=None, history=False, absolute=False, rot6d=False, history_steps=1,
+               state_chunk=False):
     """Load every episode of a split ("train" or "val") into flat arrays.
 
     Each frame is stored once (uint8). `pair_index` lists the positions t whose
@@ -679,6 +730,11 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
     NEW (A1) `rot6d=True`: the action with 6D orientation (load_table); `stats` must have been
     computed with it. Checked: the names fit the array and the stats, and they are 6D exactly
     when rot6d is on (a script that forgets the flag for a 6D run stops here).
+    NEW (C2) `state_chunk=True` (needs stats["state_chunk"]): the split carries
+    "state_chunk_factor" (k, state_dim), "state_chunk_outputs" and "state_last_row" (the last
+    row of each row's episode), and get_pairs adds the future-state targets s_n(t+1..t+k), one
+    per state group (state_chunk_targets: past the episode's last row, its last state is
+    repeated; "n_state_chunk_clamped" counts those pairs).
     """
     check_split(split)
     if history_steps < 1 or (history_steps > 1 and not history):   # NEW (history steps)
@@ -717,6 +773,7 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
     states = np.empty((N, state_dim), np.float32)
     actions = np.empty((N, action_dim), np.float32)
     episode_index = np.empty(N, np.int64)
+    last_row = np.empty(N, np.int64)   # NEW (C2): the last row of each row's episode
     pair_index = []
     n_untrimmed = 0
 
@@ -734,6 +791,7 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
         states[start:start + T] = normalise(ep_states, stats, "observation.state")
         actions[start:start + T] = normalise(ep_actions, stats, "action")
         episode_index[start:start + T] = ep
+        last_row[start:start + T] = start + T - 1
         # plain: t and t+1 in the kept rows; E8 chunk: anchor t-1 and the whole chunk in them
         lo, hi = kept_window(ep, T, keep_ranges)                 # (0, T-1) without keep_ranges
         pair_index.append(start + pair_positions(lo, hi, chunk))
@@ -756,6 +814,14 @@ def load_split(split, root=ROOT, camera=CAMERA, size=IMG_SIZE, stats=None, episo
         **({} if chunk is None else {"chunk_factor": chunk_factor(stats)}),   # E8: (k, action_dim)
         **({"absolute": True} if absolute else {}),   # NEW (Phase 2): marker for get_pairs
     }
+    if state_chunk:   # NEW (C2): the future-state targets (get_pairs, state_chunk_targets)
+        k = stats["state_chunk"]["k"]
+        out["state_chunk_factor"] = state_chunk_factor(stats)
+        out["state_chunk_outputs"] = state_chunk_outputs(stats)
+        out["state_last_row"] = last_row
+        out["n_state_chunk_clamped"] = int((pair_index + k > last_row[pair_index]).sum())
+        print(f"{split}: state chunk k = {k}, last state repeated (episode end) on "
+              f"{out['n_state_chunk_clamped']} of {len(pair_index)} pairs")
     if history:   # NEW (history): h(t) / scale at the pair rows (other rows are never read)
         h, ok_s, ok_a = history_changes(out, keep_ranges)
         scale = np.asarray(stats["history_scale"]["scale"], np.float64)
@@ -794,6 +860,15 @@ def chunk_absolute_targets(data, t):
     steps = t[:, None] + np.arange(len(data["chunk_factor"]))   # (B, k): t, t+1, ..., t+k-1
     return data["actions"][steps].astype(np.float32)
 
+def state_chunk_targets(data, t):
+    """NEW (C2): s_n(t+i) for i = 1..k, shape (B, k, state_dim), normalised (no offset, no F):
+    the future-state heads' absolute target (their loss is on (ŝ - s) * F_s, s_n(t) cancels).
+    A step past the episode's last row repeats its last state, so a target never leaves the
+    episode (the actor's pairs end at t+k-1; t+k can be past the end)."""
+    k = len(data["state_chunk_factor"])
+    steps = np.minimum(t[:, None] + np.arange(1, k + 1), data["state_last_row"][t][:, None])
+    return data["states"][steps].astype(np.float32)
+
 def absolute_to_offsets(pred_abs, anchor_n, F):
     """(B, k, D) absolute a_n -> option-C offsets (a_n - a_n(t-1)) * F: chunk_targets' units."""
     return (np.asarray(pred_abs) - np.asarray(anchor_n)[:, None]) * F
@@ -827,4 +902,8 @@ def get_pairs(data, idx):
         targets["action_output"] = chunk_absolute_targets(data, t)
     if "history" in data:        # NEW (history): [Δs(t), Δa(t-1)] (| older lags) / scale
         inputs["history_input"] = data["history"][t]
+    if "state_chunk_factor" in data:   # NEW (C2): s_n(t+1..t+k), one target per state group
+        future = state_chunk_targets(data, t)
+        for name, dims in data["state_chunk_outputs"]:
+            targets[name] = future[:, :, dims]
     return inputs, targets

@@ -181,6 +181,59 @@ def chunk_metrics(pred, true, anchor_n, stats, names, steps=CHUNK_STEPS):
         m[f"chunk/{key}/mean"] = float(e.mean())
     return m
 
+STATE_CHUNK_STEPS = (1, 2, 4, 8, 16)   # NEW (C2): the horizons reported (those <= k)
+
+def state_chunk_metrics(pred, split, stats, prev_ok, steps=STATE_CHUNK_STEPS):
+    """NEW (C2): the future-state heads on every pair t of `split`, per state group and horizon
+    i (1-based: s(t+i)), next to two no-learning lines on the same pairs:
+      copy      s(t) at every step (= the untrained head);
+      constvel  s(t) + i·Δs(t), Δs(t) = s(t) - s(t-1) where prev_ok (data.prev_in_window, the
+                history rule), else 0 (= copy).
+    pred = {output name: (P, k, d_g) normalised}. Keys "state_chunk/<group>/...":
+      step_XX/{model,copy,constvel}_l1  the training loss's units: mean |(ŝ - s) * F_s|
+      step_XX/{model,copy,constvel}_rad mean ||ŝ - s|| of the group, raw units (STAR-IL: rad)
+      step_XX/ratio_copy                model_l1 / copy_l1 (< 1: better than copy)
+      step_XX/moving_share              share of pairs whose true move ||s(t+i) - s(t)|| > 0
+      step_XX/moving_{model,copy}_l1    the L1 on those pairs only (endo360 is still ~84 %)
+      mean/{model,copy,constvel}_l1     over all k steps (= the logged loss for the model)."""
+    from models.data import state_chunk_targets, state_chunk_factor
+    t = split["pair_index"]
+    true = state_chunk_targets(split, t).astype(np.float64)          # (P, k, state_dim)
+    s_t = split["states"][t].astype(np.float64)
+    vel = np.where(prev_ok[:, None], s_t - split["states"][t - 1], 0.0)
+    k = true.shape[1]
+    F = state_chunk_factor(stats).astype(np.float64)                 # (k, state_dim)
+    i = np.arange(1, k + 1)[None, :, None]
+    lines = {"copy": np.broadcast_to(s_t[:, None], true.shape), "constvel": s_t[:, None] + i * vel[:, None]}
+    m = {}
+    for name, dims in split["state_chunk_outputs"]:
+        g = name[len("future_"):]
+        preds = {"model": np.asarray(pred[name], np.float64), **{w: p[..., dims] for w, p in lines.items()}}
+        tr, tr_raw = true[..., dims], unnormalise_group(true[..., dims], stats, dims)
+        l1 = {w: np.abs((p - tr) * F[:, dims]).mean(axis=-1) for w, p in preds.items()}   # (P, k)
+        rad = {w: np.linalg.norm(unnormalise_group(p, stats, dims) - tr_raw, axis=-1)
+               for w, p in preds.items()}                                              # (P, k)
+        moving = rad["copy"] > 0                     # the true move ||s(t+i) - s(t)||, raw
+        for step in (s for s in steps if s <= k):
+            j, key = step - 1, f"state_chunk/{g}/step_{step:02d}"
+            for w in preds:
+                m[f"{key}/{w}_l1"] = float(l1[w][:, j].mean())
+                m[f"{key}/{w}_rad"] = float(rad[w][:, j].mean())
+            m[f"{key}/ratio_copy"] = m[f"{key}/model_l1"] / max(m[f"{key}/copy_l1"], 1e-12)
+            mv = moving[:, j]
+            m[f"{key}/moving_share"] = float(mv.mean())
+            for w in ("model", "copy"):
+                m[f"{key}/moving_{w}_l1"] = float(l1[w][mv, j].mean()) if mv.any() else float("nan")
+        for w in preds:
+            m[f"state_chunk/{g}/mean/{w}_l1"] = float(l1[w].mean())
+    return m
+
+def unnormalise_group(x, stats, dims):
+    """NEW (C2): the dims `dims` of normalised states (..., d_g) back to raw units."""
+    offset = np.asarray(stats["observation.state"]["offset"], np.float64)[dims]
+    divisor = np.asarray(stats["observation.state"]["divisor"], np.float64)[dims]
+    return np.asarray(x, np.float64) * (divisor + 1e-8) + offset   # as data.unnormalise
+
 def rotation_6d_angle_deg(r6_pred, r6_true):
     """NEW (A1): angle (degrees) between two raw 6D orientations, (..., 6) each. Both are read
     through Gram-Schmidt (D3: GS only in the evaluation); a 6D that comes from a rotation is

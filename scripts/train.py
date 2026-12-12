@@ -48,7 +48,7 @@ from models.references import (constvel_huber, constvel_state_mse_per_dim, copy_
 from models.run_config import (LOSS_WEIGHTS, LOSSES, OUTPUTS, build_model, check_schedule,
                                dataset_root, delta_factor, episodes_for, freeze_label,
                                git_commit, loss_weights, metric_name, prepare_stats,
-                               run_absolute, run_history, run_history_steps, run_keep_ranges, run_loss,
+                               run_absolute, run_history, run_history_steps, run_keep_ranges, run_state_chunk, run_loss,
                                run_norm, run_quat_ref, run_rot6d, save_json)
 from models.simple_world_model.swm import WM_MIXER_KERNEL
 
@@ -109,6 +109,14 @@ def parse_args():
                    help="K: the history holds the K most recent one-step changes, lag by lag "
                         "(data.load_split history_steps; state-only A5); needs --history; "
                         "default 1 (as before)")
+    p.add_argument("--state-chunk", type=int, default=None,              # NEW (C2)
+                   help="k: one future-state head per state group, s(t+1..t+k), R1-C-style "
+                        "(zero-initialised change ÷ F_s + s(t)), L1 on the option-C-style "
+                        "offsets; F_s from the train split (norm_stats.json state_chunk); needs "
+                        "--w-state-groups; the one-step head stays (its weight: --w-next-state)")
+    p.add_argument("--w-state-groups", default=None,                     # NEW (C2)
+                   help="loss weight of each future-state head, by state group, e.g. "
+                        "kuka_joint_pos=0.3,endo360_joint_pos=0.3 (every group, none twice)")
     p.add_argument("--rot6d", action="store_true",                        # NEW (B1)
                    help="action orientation as 6D (first two columns of R) instead of the "
                         "quaternion, for the anchor, history, target, WM action input and "
@@ -163,6 +171,22 @@ def parse_args():
         p.error("--absolute needs --chunk")
     if args.history_steps < 1 or (args.history_steps > 1 and not args.history):   # NEW (B1)
         p.error("--history-steps K needs --history and K >= 1")
+    if args.state_chunk is not None or args.w_state_groups is not None:   # NEW (C2)
+        if args.state_chunk is None or args.w_state_groups is None:
+            p.error("--state-chunk and --w-state-groups go together")
+        if args.state_chunk < 1:
+            p.error("--state-chunk k needs k >= 1")
+        groups = list(data.state_groups(data.feature_names(Path(args.dataset_root))[0]))
+        try:
+            pairs = [kv.split("=") for kv in args.w_state_groups.split(",")]
+            weights = {g.strip(): float(v) for g, v in pairs}
+        except ValueError:
+            p.error(f"--w-state-groups: 'group=weight,...', got {args.w_state_groups!r}")
+        if sorted(weights) != sorted(groups) or len(pairs) != len(weights):
+            p.error(f"--w-state-groups needs each state group once: {groups}")
+        if min(weights.values()) < 0:
+            p.error("--w-state-groups: weights must be >= 0")
+        args.w_state_groups = {g: weights[g] for g in groups}   # saved as a dict in config.json
     if args.rot6d and not args.chunk:   # NEW (B1): as train_state_only.py (A1)
         p.error("--rot6d needs --chunk (A1 is defined on the chunk actor)")
     if args.actor_img != "flat" and args.encoder != "simple_cnn":   # NEW (M2)
@@ -216,17 +240,20 @@ def train(args):
     stats, quat_ref, keep_ranges, keep_hash = prepare_stats(
         root, out, args.canonical_quaternion, args.keep_ranges, args.chunk, args.history,
         args.state_delta, rot6d=args.rot6d,   # NEW (B1)
+        state_chunk=args.state_chunk,         # NEW (C2)
         norm=args.norm)   # keep ranges checked in parse_args; NEW (N1) norm
     train_split = data.load_split("train", root=root, stats=stats, quat_ref=quat_ref,
                                   episodes=episodes_for("train", args.max_episodes, root),
                                   chunk=args.chunk, keep_ranges=keep_ranges, history=args.history,
                                   absolute=bool(args.absolute),   # NEW (Phase 2)
-                                  rot6d=args.rot6d, history_steps=args.history_steps)   # NEW (B1)
+                                  rot6d=args.rot6d, history_steps=args.history_steps,   # NEW (B1)
+                                  state_chunk=bool(args.state_chunk))                   # NEW (C2)
     val = data.load_split("val", root=root, stats=stats, quat_ref=quat_ref,
                           episodes=episodes_for("val", args.max_episodes, root), chunk=args.chunk,
                           keep_ranges=keep_ranges, history=args.history,
                           absolute=bool(args.absolute),
-                          rot6d=args.rot6d, history_steps=args.history_steps)   # NEW (B1)
+                          rot6d=args.rot6d, history_steps=args.history_steps,   # NEW (B1)
+                          state_chunk=bool(args.state_chunk))                   # NEW (C2)
 
     # evaluation schedule: one Keras "epoch" = one check (run_config.check_schedule; shuffle
     # order: see below)
@@ -280,6 +307,17 @@ def train(args):
         reference_logs["val_next_state_output_loss_zero"] = metrics.state_delta_metrics(
             val["states"][val["pair_index"]], val["states"][val["pair_index"]],
             val["states"][val["pair_index"] + 1], factor)["next_state_delta_huber_zero"]
+    if args.state_chunk:   # NEW (C2): each future-state head's lines, in its loss units (L1)
+        lines = metrics.state_chunk_metrics(
+            {name: np.zeros((len(val["pair_index"]), args.state_chunk, len(dims)))
+             for name, dims in val["state_chunk_outputs"]},   # (no model: only the lines are kept)
+            val, stats, data.prev_in_window(val, keep_ranges))
+        for name, _ in val["state_chunk_outputs"]:
+            g = name[len("future_"):]
+            for w in ("copy", "constvel"):
+                reference_logs[f"val_{name}_loss_{w}"] = lines[f"state_chunk/{g}/mean/{w}_l1"]
+            print(f"{name}: val L1 copy {reference_logs[f'val_{name}_loss_copy']:.4f}, "
+                  f"constvel {reference_logs[f'val_{name}_loss_constvel']:.4f}")
     cfg.update(**reference_logs)
     if args.state_skip:   # 1a: before any training, the state head must be exactly copy_state
         inputs, _ = next(iter(val_ds))
@@ -288,6 +326,16 @@ def train(args):
         print(f"state skip check: max |next_state - state_input| = {gap} (must be 0)")
         if gap != 0.0:
             raise AssertionError(f"untrained --state-skip model is not copy_state (gap {gap})")
+    if args.state_chunk:   # NEW (C2): before any training, each future head must be copy exactly
+        inputs, _ = next(iter(val_ds))
+        out_ = dict(zip(model.output_names, model(inputs, training=False)))
+        s_now = inputs["state_input"].numpy()
+        for name, dims in val["state_chunk_outputs"]:
+            pred = out_[name].numpy()
+            if not np.array_equal(pred, np.broadcast_to(s_now[:, None, dims], pred.shape)):
+                raise SystemExit(f"--state-chunk: the untrained {name} is not s_n(t) exactly")
+        print(f"--state-chunk: untrained future heads = s_n(t) exactly on the first val batch "
+              f"({len(s_now)} pairs x {args.state_chunk} steps)")
     if args.absolute:   # NEW (Phase 2): before any training, the actor must be stand-still exactly
         inputs, _ = next(iter(val_ds))
         pred_action = model(inputs, training=False)[0].numpy()
@@ -397,6 +445,7 @@ def train(args):
                                 "actor_img": args.actor_img,                    # NEW (M2)
                                 "rot6d": args.rot6d,                            # NEW (B1)
                                 "history_steps": args.history_steps,            # NEW (B1)
+                                "state_chunk": args.state_chunk,                # NEW (C2)
                                 "backbone_lr_ratio": args.backbone_lr_ratio,    # NEW (B3a)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
                                 "epochs": cfg["epochs_run"],
@@ -435,7 +484,8 @@ def eval_only(args):
                           keep_ranges=keep_ranges, history=run_history(cfg),
                           absolute=bool(run_absolute(cfg)),   # NEW (Phase 2); older runs: off
                           history_steps=run_history_steps(cfg),   # NEW (history steps); older: 1
-                          rot6d=run_rot6d(cfg))                   # NEW (B1); older runs: off
+                          rot6d=run_rot6d(cfg),                   # NEW (B1); older runs: off
+                          state_chunk=bool(run_state_chunk(cfg)))   # NEW (C2); older runs: off
     model = build_model(cfg, stats)
     model.load_weights(str(out / "best.weights.h5"))
     val_metrics = evaluate(model, val, stats, cfg["batch_size"], root, delta_factor(cfg, stats),

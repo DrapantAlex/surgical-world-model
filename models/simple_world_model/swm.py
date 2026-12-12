@@ -17,7 +17,7 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
                             freeze_encoder=False, unfreeze_last_n=0, delta_factor=None,
                             action_chunk=None, state_skip=False, state_layers=1, init_seed=0,
                             wm_mixer_blocks=0, history_dim=0, absolute=None, chunk_factor=None,
-                            actor_img="flat"):
+                            actor_img="flat", state_chunk=None):
     # NEW (E7): delta_factor = data.state_delta_factor(stats) -> the state head predicts the
     #   change f (in Δ/scale units) and next_state = state + delta_factor * f; None = original
     # NEW (E8): action_chunk = k -> the actor predicts k offsets from a(t-1), shape (k, action_dim)
@@ -46,6 +46,10 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
     #   so no draw from the initialiser sequence. "flat" = the graphs above, unchanged.
     if history_dim < 0:
         raise ValueError(f"history_dim must be >= 0, got {history_dim}")
+    # NEW (C2): state_chunk = {"factor": F_s (k, state_dim), "outputs": [(name, dims)]}
+    #   (data.state_chunk_factor / state_chunk_outputs) -> one future-state head per state group,
+    #   s_n(t+1..t+k), built like the R1-C actor head; None = no such head (every older run).
+    #   The one-step state head stays as it is (its loss weight decides whether it trains).
     if actor_img not in ("flat", "avg"):
         raise ValueError(f"actor_img must be 'flat' or 'avg', got {actor_img!r}")
     if actor_img == "avg" and encoder != "simple_cnn":
@@ -180,8 +184,37 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
         3, 3, strides=2, padding="same", activation="sigmoid",
         name="next_image_output")(dec)
 
+    # --- E: NEW (C2) future-state heads, one per state group ---
+    # Each: Dense(128, relu) on the WM features -> zero-initialised Dense(k x d_g) (the change in
+    # option-C units) -> (k, d_g) -> ÷F_s (FixedScale, no weights) -> + s_n(t) of the group
+    # repeated k times. So the untrained head is copy (s_n(t) at every step) exactly.
+    # Built AFTER the decoder, every layer named, the hidden Dense with its own seeded Glorot and
+    # the rest zeros: no draw from the global initialiser sequence and no auto-name change, so
+    # every other layer starts exactly as without the heads.
+    future_outputs = []
+    if state_chunk is not None:
+        F_s = np.asarray(state_chunk["factor"], np.float32)
+        k = F_s.shape[0]
+        for gi, (name, dims) in enumerate(state_chunk["outputs"]):
+            if list(dims) != list(range(dims[0], dims[-1] + 1)):
+                raise ValueError(f"state group {name}: dims {dims} are not contiguous")
+            h = layers.Dense(128, activation="relu", name=f"{name}_hidden",
+                             kernel_initializer=keras.initializers.GlorotUniform(
+                                 seed=init_seed + 3000 + gi))(wm_features)
+            d = layers.Dense(k * len(dims), kernel_initializer="zeros", bias_initializer="zeros",
+                             name=f"{name}_change")(h)
+            d = layers.Reshape((k, len(dims)), name=f"{name}_change_steps")(d)
+            d = FixedScale(F_s[:, dims], name=f"{name}_to_norm")(d)
+            # s_n(t) of the group: named, weightless layers (state as a column, crop the group's
+            #   rows, back to a vector), so no auto-named slicing layer appears
+            s_g = layers.Reshape((len(dims),), name=f"{name}_anchor")(
+                layers.Cropping1D((dims[0], state_dim - 1 - dims[-1]), name=f"{name}_crop")(
+                    layers.Reshape((state_dim, 1), name=f"{name}_state_cols")(state_input)))
+            repeated = layers.RepeatVector(k, name=f"{name}_anchor_repeat")(s_g)
+            future_outputs.append(layers.Add(name=name)([repeated, d]))
+
     return keras.Model(
         inputs=[image_input, state_input, language_input, action_input] + anchor + history,
-        outputs=[action_output, next_state_output, next_image_output],
+        outputs=[action_output, next_state_output, next_image_output] + future_outputs,
         name="actor_world_model")
 

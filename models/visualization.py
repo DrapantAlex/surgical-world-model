@@ -65,7 +65,8 @@ class WorldModelTimelineCallback(keras.callbacks.Callback):
         last = epoch == self.params["epochs"] - 1
         if epoch % self.every != 0 and not last:      # CHANGED: every 25 epochs, not every epoch
             return
-        pred_actions, _, pred_next = self.model.predict(self.ref_inputs, verbose=0)
+        out = self.model.predict(self.ref_inputs, verbose=0)   # NEW (C2): + future heads after these
+        pred_actions, pred_next = out[0], out[2]
         img = self.create_timeline_image(pred_next, pred_actions)
         with self.file_writer.as_default():
             tf.summary.image("Episode_Timeline_Rollout", img[None], step=epoch)

@@ -2584,3 +2584,167 @@ B1's model with every head on, on 40 train / 8 val episodes (14,839 / 2,728 pair
 | CLAUDE.md full-option smoke | exit 0 |
 
 **Confounds:** one seed. B1 is the only WM-off reference at this setup.
+
+### Phase C2: future-state heads (plan, decided 2026-12-11; weights still open)
+
+Tags: **[M]** = measured on my files, **[H]** = hypothesis (not tested).
+
+#### The data: at which horizon is there motion that copy and extrapolation can't predict? (`look_state_horizons.py` → `outputs/analysis/state_horizons/train.json`)
+
+Train split's state table only: 146,609 pairs, B1's group-minmax stats and keep ranges. Noise per dim is median |second difference| / (0.6745 √6); the floor N = √(2 Σ σ²) is the size of ‖s(t+i) − s(t)‖ from noise alone. [M]
+
+**KUKA joints (7 dims): smooth, almost noise-free** (N = 5·10⁻⁵ rad, quantum 4·10⁻⁷).
+
+| horizon i | median move (rad) | SNR = move ÷ N | constant velocity ÷ N | MSE: constant velocity ÷ copy |
+|---|---|---|---|---|
+| 1 | 4.7·10⁻⁴ | 9.5 | 3.1 | 0.09 |
+| 2 | 9.4·10⁻⁴ | 19 | 7.7 | 0.10 |
+| 4 | 1.8·10⁻³ | 37 | 18 | 0.14 |
+| 8 | 3.5·10⁻³ | 71 | 47 | 0.26 |
+| 16 | 6.7·10⁻³ | 136 | 114 | 0.46 |
+
+**endo360 (1 dim): a quantised needle-driver joint** (quantum 6.06·10⁻⁴ rad), still in 84 % of the steps. It is not in the action (the 9-D KUKA pose).
+
+| horizon i | pairs that move | move when it moves: median / p90 (rad) | MSE: constant velocity ÷ copy | copy MSE from the top 1 % of pairs |
+|---|---|---|---|---|
+| 1 | 16 % | 4.2·10⁻³ / 1.5·10⁻² | 2.1 | 71 % |
+| 4 | 32 % | 4.8·10⁻³ / 2.8·10⁻² | 3.8 | 44 % |
+| 8 | 42 % | 4.8·10⁻³ / 4.4·10⁻² | 5.0 | 36 % |
+| 16 | 56 % | 2.4·10⁻³ / 6.6·10⁻² | 6.6 | 30 % |
+
+- **KUKA:** at i = 1–2, constant velocity from Δs(t) removes ≈ 90 % of the MSE, and the WM gets Δs(t) as an input. That is why C0's one-step target had nothing to learn. From i ≈ 4 there is motion that extrapolation can't predict; at i = 16 it leaves 46 % of the copy MSE (≈ 114 noise units). [M]
+- **endo360:** copy is the best rule at every horizon; it moves in bursts. Its future can come only from the scene or the history, never from a(t). [M; that the scene helps is H]
+
+#### Decisions (12-11, all the recommended options)
+
+1. The WM's action input stays a(t) (not the true future chunk, which would make KUKA ≈ IK of the given poses).
+2. Two heads: KUKA and endo360.
+3. L1 on the option-C-style offsets (ŝ − s)·F_s, the same as the actor (`STATE_CHUNK_LOSS`).
+4. F_s by the actor's chunk rule, max(median, 0.25 × mean). For endo360 the floor sets the scale at every step; `check_state_chunk` lists which steps.
+5. All 16 steps.
+6. At the episode end the last state is repeated (val pairs unchanged: 0 clamped pairs at k = 16 in the smoke's 2 episodes; the hand check covers the clamp).
+7. The weights are chosen after measuring each head's push (C2-0).
+8. The base is decided after C1.
+
+#### Code (`NEW (C2):` markers)
+
+| file | change |
+|---|---|
+| `data.py` | `compute_state_chunk_scale`, `state_chunk_factor`, `state_chunk_outputs` / `future_output_name`, `state_chunk_targets` (clamp), `load_split(state_chunk=)`, `get_pairs` adds one target per group |
+| `swm.py` | section E: one head per group (Dense(128, relu) → zero-initialised Dense(k·d_g) → ÷F_s → + s_n(t) of the group), built after the decoder with named, seeded layers; the one-step state head stays |
+| `run_config.py` | `run_state_chunk`, the heads' L1 losses and weights in `loss_weights`, `prepare_stats(state_chunk=)` |
+| `train.py` | `--state-chunk k`, `--w-state-groups g=w,...` (every group once, ≥ 0, refused alone); the untrained heads checked = s_n(t) before training; copy / constant-velocity lines in the logs |
+| `pipeline.py` | the target keys from `get_pairs` (were three fixed ones) |
+| `evaluation.py`, `visualization.py` | outputs read by name / position, so extra outputs don't break them |
+| `metrics.py` | `state_chunk_metrics`: per group and horizon, model / copy / constant velocity in L1 and raw units, on moving pairs too |
+| `look_wm_scales.py` | any set of heads; `--state-chunk k` adds the heads to B1's model (C2-0) |
+| new `check_state_chunk.py` | scale, targets, untrained copy, head independence, loss |
+
+#### Checks [M]
+
+| check | result |
+|---|---|
+| `check_eval_unchanged compare pre-refactor` (after every edit) | UNCHANGED |
+| `check_state_chunk --run smoke-c2b` | ALL OK: scale = the hand recomputation exactly; 538 target rows = the hand loop, none from another episode; untrained = s_n(t) exactly; noise on one head leaves every other output bit-identical; compiled loss = metrics L1 (rel 2·10⁻⁸) |
+| smoke `smoke-c2b` (C1's flags + `--state-chunk 16 --w-state-groups kuka_joint_pos=0.3,endo360_joint_pos=0.3`) | exit 0; untrained heads = s_n(t) and actor = a_n(t−1) exactly; per-head losses and their lines logged |
+| `--eval-only` on `smoke-c2b` | largest difference 1.2·10⁻¹¹ |
+| `look_phase_a`, `check_image_use` on `smoke-c2b` | run |
+| CLAUDE.md full-option smoke; six misuse cases of the flags | exit 0; all refused before a folder is made |
+
+#### C2-0 (`look_wm_scales --state-chunk 16` → `outputs/analysis/wm_scales/c2-0.json`): the heads' hidden ReLUs die
+
+Same protocol as C0 (40 / 8 episodes, 500 steps). [M]
+
+| head | fresh: val loss start → end | b1: val loss start → end | copy / constant velocity | b1, steps 401–500: push ÷ actor per batch |
+|---|---|---|---|---|
+| KUKA (L1) | 0.398 → 0.398 | 0.398 → **0.298** | 0.398 / 0.214 | 2.2 [1.3, 3.5]; cos with the actor +0.37 |
+| endo360 (L1) | 4.305 → 4.305 | 4.305 → 4.305 | 4.31 / 5.93 | 0 |
+
+- In fresh mode both heads' push falls to **exactly 0** after ≈ 10 steps, and in b1 mode the endo360 head's does too.
+- Active hidden units (out of 128) in a 100-step fresh loop: endo360 127 → 29 → 1 → 0 at steps 0 / 5 / 20 / 100; KUKA 127 → 122 → 70 → 5. The old one-step state head ends at 0 / 128. This turns C0's "state push exactly 0" [H: dead units] into **[M]**.
+- The hidden layers read ≈ 50,773 inputs (mostly the flat encoder map). With Adam each weight moves by ≈ lr per step, so a pre-activation can move by roughly fan-in × lr × |x| in one step, far more than its initial size (≈ 0.03). One push in the wrong direction switches every unit off for good. [H for the mechanism; the deaths are M]
+- The decoder's `latent` loses half its units (508 → 241 of 512) but keeps learning. [M]
+
+**Open decision before C2:**
+- a fix for the dead units: the heads read the pooled encoder features (256, the actor's `avg`) instead of the flat map, or LeakyReLU, or a smaller learning rate for the heads;
+- then C2-0 again, then the weights.
+
+### Results: Phase C1 (`...-wimg1-abs-skipoff-l1-aug-actavg-rot6d-gminmax-histk4-val1000-seed0`)
+
+Tags: **[M]** = measured on my files, **[H]** = hypothesis (not tested).
+
+**Analyses:**
+- `look_phase_a.py --runs <B1> <C1> <K4>` → `outputs/analysis/phase_a/B1_C1_K4.json`. The same 17,692 val pairs; B1 and C1 reproduce their saved keys within 3·10⁻⁶, K4 exactly.
+- `check_image_use.py --run <C1>`.
+- `look_wm_scales.py --run <C1> --steps 0` → `outputs/analysis/wm_scales/C1.json`.
+
+C1 ran to the end: 210 checks, best at check 164 (35.8 epochs), 221 min. The stop rule did not fire: check 60 was 0.4220 < 0.44. [M]
+
+#### The actor [M]
+
+Changes vs B1 / vs K4; R0's 3-seed spread is ≈ 0.9 % in mm and 0.3 % in degrees.
+
+| | B1 | C1 | K4 | C1 vs B1 | C1 vs K4 |
+|---|---|---|---|---|---|
+| mm mean | 1.3934 | 1.3887 | 1.4046 | −0.3 % | −1.1 % |
+| mm step 1 / 8 / 16 | 0.0706 / 1.307 / 2.772 | 0.0701 / 1.304 / 2.766 | 0.0720 / 1.317 / 2.803 | −0.7 / −0.2 / −0.2 % | |
+| mm p99 / p99.9, all steps | 8.19 / 15.64 | 8.13 / 15.06 | 8.35 / 15.74 | −0.7 / −3.7 % | −2.6 / −4.3 % |
+| deg mean | 0.3659 | 0.3654 | 0.3667 | −0.1 % | −0.4 % |
+| deg step 1 / 8 / 16 | 0.0119 / 0.347 / 0.702 | 0.0119 / 0.347 / 0.700 | 0.0115 / 0.347 / 0.703 | 0 / 0 / −0.4 % | |
+| deg p99, all steps | 4.10 | 4.01 | 4.17 | −2.2 % | −3.7 % |
+| × stand-still mm / deg | 0.504 / 0.658 | 0.502 / 0.657 | 0.508 / 0.659 | | |
+| copycat position / rotation | 0.833 / 0.675 | 0.845 / 0.701 | 0.855 / 0.672 | | |
+| train / val loss at best | 0.401 / 0.416 | 0.388 / 0.416 | 0.399 / 0.416 | | |
+| val ÷ train | 1.038 | 1.072 | 1.045 | | |
+| final val L_pos / L_rot | 0.320 / 0.465 | 0.320 / 0.464 | 0.323 / 0.463 | | |
+| best check (epochs) | 122 (26.6) | 164 (35.8) | 165 (36.0) | | |
+
+START/STOP groups (median splits of past and future 16-step motion), C1 vs B1:
+
+| group (pairs) | mm mean | deg mean | deg step 16 |
+|---|---|---|---|
+| still → still (7,288) | +1.0 % | +2.3 % | +3.7 % |
+| START (1,558) | −1.3 % | +0.7 % | +0.2 % |
+| STOP (1,558) | −0.0 % | **−2.2 %** (−1.5 % vs K4) | −2.5 % |
+| moving → moving (7,288) | −0.5 % | −0.3 % | −0.8 % |
+
+#### Does the actor use the image? (`check_image_use`, loss change when frame t is replaced) [M]
+
+| | B1 (WM off) | C1 (WM on) |
+|---|---|---|
+| another val episode's frame | +2.4 % | **+8.8 %** (mm +12.0 %, deg +7.4 %) |
+| the mean train frame | +2.6 % | **+7.3 %** (mm +9.3 %, deg +6.2 %) |
+| reading (1 % threshold) | used, weakly | used (carries information) |
+| image share of the actor's first Dense (Σ mean \|w\| × std over the rows) | 7 % | **17 %** |
+
+- **The WM made the actor lean on the image:** without it the loss rises 7–9 % instead of 2–3 %, and the image's share of the input more than doubled. [M]
+- **It looks like scene use, not an episode ID.** The wrong-episode penalty is only a little larger than the mean-frame penalty (ratio 1.2). For B3a's memorisation it was 13.4 vs 6.1 % (ratio 2.2). [M for the ratios; "scene" is H]
+- **But it substitutes rather than adds:** the actor depends on the image more while its accuracy is unchanged. What it reads from the image, it could also get from the state and history. [H, consistent with the two measurements]
+
+#### The world model [M]
+
+| | value | copy frame | constant velocity |
+|---|---|---|---|
+| val next-image MSE at the best check | 0.00245 (B1, untrained: 0.102) | 0.00066 | 0.0012 |
+| next-image MSE, another episode's frame / the mean frame | 0.0973 (+3,866 %) / 0.0638 (+2,500 %) | | |
+| push on the encoder, image ÷ actor (over 20 fixed val batches) | 0.079 (C0 predicted 0.6–1.25) | | |
+| cos(actor, image) on the encoder | −0.17 | | |
+| next-state MSE (weight 0) | = copy (1.70·10⁻⁵) | | |
+
+- **The image head learns but stays 3.7× worse than copying the frame** (2× worse than constant velocity), as in November (≈ 4×). Through the 512-unit bottleneck it does not reproduce the frame's detail. [M; the bottleneck as the cause is H]
+- **Its push at the best check is ≈ 8× smaller than C0 predicted.** C0 measured after 500 steps, while the decoder was still improving fast; by check 164 its gradient has shrunk. [M for the numbers; the reason is H]
+- C2-0 found that the decoder's `latent` layer loses about half its ReLU units early on (fresh loop: 508 → 241 of 512). Not measured in C1 itself. [M in C2-0; for C1, H]
+
+#### In five lines
+
+| | |
+|---|---|
+| Prediction (C1 < B1 and < K4 in mm and degrees, also at STOP) | **Not supported.** The means differ by ≤ 1 seed spread (mm −0.3 % vs B1, −1.1 % vs K4; deg −0.1 / −0.4 %). The STOP rotation (−2.2 %) and the tails (p99.9 mm −3.7 %) are one-seed hints. |
+| Secondary (scene use; image share does not collapse) | **Holds.** The image share is 7 % → 17 %; penalty ratio 1.2 (no episode ID). |
+| Surprise | **"C1 ≈ B1" in part:** the WM learns and the actor uses the image, but gains nothing from it. Not "C1 > B1": the negative cosine did not hurt the actor. |
+| Decision tree | **Orange:** the WM learns, the actor is the same, and image use shifted to scene information. Pre-registered next: history dropout, then 2 frames. |
+| Confounds | One seed. The best check is later than B1's (164 vs 122), with a larger train/val gap (1.072 vs 1.038). |
+
+#### Decision
+
+To be made: history dropout on C1 (the pre-registered orange step), C2 on C1 (after the dead-ReLU fix), or seeds 1 and 2 of C1 and B1.
