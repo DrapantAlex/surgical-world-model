@@ -29,6 +29,17 @@ Does the world model itself use the frame it is given?
 
   python -m scripts.analysis.check_image_use --run <run>
 -> outputs/analysis/image_use/<run>.json
+
+NEW (C1b) --zero-history: does the image overlap the history? A 2x2 of frame (real / mean train
+frame) x history input (real / all 0), on the same val pairs:
+  (a) real frame, real history    (c) mean frame, real history
+  (d) real frame, history = 0     (e) mean frame, history = 0
+history penalty = d/a - 1; image penalty with history = c/a - 1, without = e/d - 1. Overlap: the
+image matters more once the history is gone. (a) and (d) also per START/STOP group (the masks of
+look_phase_a, rebuilt from the data). State-only runs (K4): (a) and (d) only. History = 0 means
+"no motion in the last K steps" (seen at window starts), not "missing".
+  python -m scripts.analysis.check_image_use --run <run> --zero-history
+-> outputs/analysis/history_overlap/<run>.json
 """
 import argparse
 import json
@@ -111,11 +122,113 @@ def wm_image_mse(model, cond, val, batch=256):
     return tot / len(t)
 
 
+def mean_train_frame(cfg, root, stats, rot6d, rng):
+    """The mean of N_MEAN train frames drawn with `rng` (condition (c))."""
+    train = data.load_split("train", root=root, stats=stats, with_frames=True,
+                            episodes=None if cfg.get("max_episodes") is None
+                            else data.get_split_episodes("train", root)[:cfg["max_episodes"]],
+                            rot6d=rot6d)
+    rows = np.sort(rng.choice(len(train["frames"]), min(N_MEAN, len(train["frames"])), replace=False))
+    return np.asarray(train["frames"][rows], np.float64).mean(axis=0).astype(np.float32)
+
+
+def motion_groups(val, stats, root, rot6d):
+    """NEW (C1b): look_phase_a's START/STOP masks from the data alone (they do not depend on the
+    model): past move |pos a(t-1) - pos a(t-1-PAST)| (episode start: its first row) and future move
+    = the true step-16 move of the commanded position, each split at its val median."""
+    from scripts.analysis.look_phase_a import PAST, QUADRANTS
+    t = val["pair_index"]
+    names = data.feature_names(root, rot6d)[1]
+    d = (data.rot6d_starts(names) if rot6d else data.quaternion_starts(names))[0]
+    prefix = names[d].rsplit(".", 2)[0]
+    pos = [names.index(f"{prefix}.{c}") for c in "xyz"]
+    anchor_n = data.chunk_anchors(val, t)[0]
+    anchor = data.unnormalise(anchor_n, stats, "action").astype(np.float64)
+    move = data.chunk_targets(val, t) * data.chunk_scale_per_dim(stats)   # raw true offsets
+    future = np.linalg.norm(move[:, -1][:, pos], axis=-1) * metrics.POSITION_TO_MM
+    first_row = data.first_rows(val, None)[0][t]
+    past_a = data.unnormalise(val["actions"][np.maximum(t - 1 - PAST, first_row)], stats,
+                              "action").astype(np.float64)
+    past = np.linalg.norm(anchor[:, pos] - past_a[:, pos], axis=-1) * metrics.POSITION_TO_MM
+    pm, fm = past > np.median(past), future > np.median(future)
+    return {name: (pm == p) & (fm == f) for name, p, f in QUADRANTS}
+
+
+def group_scores(val, pred_abs, stats, names_a, masks):
+    """NEW (C1b): mm / degree means of each START/STOP group."""
+    t = val["pair_index"]
+    anchor_n = data.chunk_anchors(val, t)[0]
+    change = data.absolute_to_offsets(pred_abs, anchor_n, val["chunk_factor"])
+    true = data.chunk_targets(val, t)
+    out = {}
+    for name, m in masks.items():
+        g = metrics.chunk_metrics(change[m], true[m], anchor_n[m], stats, names_a)
+        out[name] = {"pairs": int(m.sum()),
+                     "mm": float(next(v for k, v in g.items() if k.endswith("_mm/mean"))),
+                     "deg": float(next(v for k, v in g.items() if k.endswith("ori_deg/mean")))}
+    return out
+
+
+def history_overlap(args, cfg, stats, root, rot6d, predict, load):
+    """NEW (C1b): the 2x2 frame x history test (see the docstring)."""
+    image = cfg.get("model_type") != "state_only"
+    names_a = data.feature_names(root, rot6d)[1]
+    loss = cfg.get("loss", "huber")
+    val = load("val")
+    if "history" not in val:
+        raise SystemExit(f"{args.run}: the run has no history input")
+    zero = {**val, "history": np.zeros_like(val["history"])}
+    masks = motion_groups(val, stats, root, rot6d)
+    res, groups = {}, {}
+    for k, split in (("a", val), ("d", zero)):
+        pred = predict(split, True)
+        res[k] = scores(split, pred, stats, names_a, loss)
+        groups[k] = group_scores(split, pred, stats, names_a, masks)
+    if image:
+        rng = np.random.default_rng(SEED)
+        other_episode_rows(val["episode_index"], rng)   # draws as the default mode does, so the
+        # mean frame is the same one as in image_use/<run>.json (condition (c) is comparable)
+        mean_frame = mean_train_frame(cfg, root, stats, rot6d, rng)
+        for k, split in (("c", val), ("e", zero)):
+            cond = {**split, "frames": np.broadcast_to(mean_frame, val["frames"].shape)}
+            res[k] = scores(cond, predict(cond, True), stats, names_a, loss)
+    rel = lambda x, y: {m: res[x][m] / res[y][m] - 1 for m in ("loss", "mm", "deg")}
+    summary = {"history_penalty": rel("d", "a")}
+    if image:
+        summary["image_penalty_with_history"] = rel("c", "a")
+        summary["image_penalty_without_history"] = rel("e", "d")
+
+    print(f"{args.run}: {len(val['pair_index'])} val pairs, loss {loss} (option C, per pair)")
+    labels = {"a": "real frame, real history", "c": "mean frame, real history",
+              "d": "real frame, history = 0", "e": "mean frame, history = 0"}
+    for k in sorted(res):
+        r = res[k]
+        print(f"  ({k}) {labels[k]:26s} loss {r['loss']:.4f}  mm {r['mm']:.4f}  deg {r['deg']:.4f}")
+    for name, v in summary.items():
+        print(f"  {name:30s} " + ", ".join(f"{m} {100 * x:+.2f} %" for m, x in v.items()))
+    print("  per group, (a) -> (d): mm, deg")
+    for name in masks:
+        a, d = groups["a"][name], groups["d"][name]
+        print(f"    {name:14s} {a['pairs']:5d}  mm {a['mm']:.4f} -> {d['mm']:.4f} ({100 * (d['mm'] / a['mm'] - 1):+.1f} %)"
+              f"  deg {a['deg']:.4f} -> {d['deg']:.4f} ({100 * (d['deg'] / a['deg'] - 1):+.1f} %)")
+    path = OUTPUTS / "analysis" / "history_overlap" / f"{args.run}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_json({"run": args.run, "n_val_pairs": int(len(val["pair_index"])), "seed": SEED,
+               "n_mean_frames": N_MEAN, "conditions": res, "summary": summary,
+               "groups": groups}, path)
+    print(f"-> {path}")
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--run", required=True)
+    p.add_argument("--zero-history", action="store_true",
+                   help="NEW (C1b): the 2x2 frame x history test (also for state-only runs)")
     args = p.parse_args()
     cfg, stats, root, rot6d, model, load, predict = load_run(args.run)
+    if args.zero_history:
+        return history_overlap(args, cfg, stats, root, rot6d, predict, load)
     if cfg.get("model_type") == "state_only":
         raise SystemExit(f"{args.run}: a state-only run has no image")
     names_a = data.feature_names(root, rot6d)[1]
@@ -132,13 +245,7 @@ def main():
         res["real"]["wm_image_mse"] = wm_image_mse(model, val, val)
         res["other"]["wm_image_mse"] = wm_image_mse(model, other, val)
     del other
-    train = data.load_split("train", root=root, stats=stats, with_frames=True,
-                            episodes=None if cfg.get("max_episodes") is None
-                            else data.get_split_episodes("train", root)[:cfg["max_episodes"]],
-                            rot6d=rot6d)
-    rows = np.sort(rng.choice(len(train["frames"]), min(N_MEAN, len(train["frames"])), replace=False))
-    mean_frame = np.asarray(train["frames"][rows], np.float64).mean(axis=0).astype(np.float32)
-    del train
+    mean_frame = mean_train_frame(cfg, root, stats, rot6d, rng)
     mean = {**val, "frames": np.broadcast_to(mean_frame, val["frames"].shape)}
     res["mean"] = scores(mean, predict(mean, True), stats, names_a, loss)
     if wm:

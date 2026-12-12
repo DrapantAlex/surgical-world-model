@@ -89,6 +89,11 @@ def loss_weights(cfg):
         w.update({data.future_output_name(g): v for g, v in cfg["w_state_groups"].items()})
     return w
 
+def run_history_dropout(cfg):
+    """NEW (C1-drop): the share of training pairs whose actor history is set to 0; older runs: 0."""
+    return cfg.get("history_dropout", 0.0)
+
+
 def run_state_chunk(cfg):
     """NEW (C2): k of the future-state heads (--state-chunk); runs saved before it: None (off)."""
     return cfg.get("state_chunk")
@@ -194,7 +199,8 @@ def build_model(cfg, stats):
                                     actor_img=run_actor_img(cfg),        # NEW (M2)
                                     state_chunk=None if not run_state_chunk(cfg) else
                                     {"factor": data.state_chunk_factor(stats),   # NEW (C2)
-                                     "outputs": data.state_chunk_outputs(stats)})
+                                     "outputs": data.state_chunk_outputs(stats)},
+                                    history_dropout=run_history_dropout(cfg))   # NEW (C1-drop)
     losses = {"action_output": action_loss,   # NEW (Phase 2): was keras.losses.Huber()
               "next_state_output": "mse" if factor is None else scaled_huber(factor),
               "next_image_output": "mse"}

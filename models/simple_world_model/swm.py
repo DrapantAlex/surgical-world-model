@@ -11,13 +11,32 @@ LANG_DIM = 512
 LATENT_DIM = 512   # NEW: size of the bottleneck
 WM_MIXER_KERNEL = 7   # NEW (1c): depthwise kernel of the WM ConvMixer blocks (7 x 7 of the 14 x 14 map)
 
+
+class HistoryDropout(layers.Layer):
+    """NEW (C1-drop): in training, per pair with probability `rate`, the WHOLE history vector
+    becomes 0; otherwise it passes unchanged. No 1/(1-rate) rescale (unlike keras Dropout): 0 keeps
+    its meaning "no motion in the last K steps", the same input as at window starts and in the
+    C1b eval test. Not in training (evaluation, inference): the identity. No weights; its
+    SeedGenerator state is not a model weight (not saved, not counted), and a rebuild with the
+    same seed draws the same masks."""
+    def __init__(self, rate, seed, **kwargs):
+        super().__init__(**kwargs)
+        self.rate = float(rate)
+        self.seed_generator = keras.random.SeedGenerator(seed)
+
+    def call(self, x, training=False):
+        if not training:
+            return x
+        keep = keras.random.uniform((keras.ops.shape(x)[0], 1), seed=self.seed_generator) >= self.rate
+        return x * keras.ops.cast(keep, x.dtype)
+
 # CHANGED: state_dim / action_dim have no default; pass data.feature_dims(root)
 def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lang_dim=LANG_DIM,
                             latent_dim=LATENT_DIM, encoder="simple_cnn",
                             freeze_encoder=False, unfreeze_last_n=0, delta_factor=None,
                             action_chunk=None, state_skip=False, state_layers=1, init_seed=0,
                             wm_mixer_blocks=0, history_dim=0, absolute=None, chunk_factor=None,
-                            actor_img="flat", state_chunk=None):
+                            actor_img="flat", state_chunk=None, history_dropout=0.0):
     # NEW (E7): delta_factor = data.state_delta_factor(stats) -> the state head predicts the
     #   change f (in Δ/scale units) and next_state = state + delta_factor * f; None = original
     # NEW (E8): action_chunk = k -> the actor predicts k offsets from a(t-1), shape (k, action_dim)
@@ -46,6 +65,14 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
     #   so no draw from the initialiser sequence. "flat" = the graphs above, unchanged.
     if history_dim < 0:
         raise ValueError(f"history_dim must be >= 0, got {history_dim}")
+    # NEW (C1-drop): history_dropout = p > 0 -> HistoryDropout(p) on the ACTOR's copy of the
+    #   history only (the WM's Concatenate keeps the real history); a(t-1) is never dropped.
+    #   0 = the graphs above, unchanged. Its own seed (init_seed + 4000): no draw from the
+    #   global initialiser sequence, so every initial weight is as without it.
+    if not 0.0 <= history_dropout < 1.0:
+        raise ValueError(f"history_dropout must be in [0, 1), got {history_dropout}")
+    if history_dropout > 0 and history_dim == 0:
+        raise ValueError("history_dropout needs the history input (history_dim > 0)")
     # NEW (C2): state_chunk = {"factor": F_s (k, state_dim), "outputs": [(name, dims)]}
     #   (data.state_chunk_factor / state_chunk_outputs) -> one future-state head per state group,
     #   s_n(t+1..t+k), built like the R1-C actor head; None = no such head (every older run).
@@ -90,9 +117,13 @@ def build_actor_world_model(state_dim, action_dim, img_h=IMG_H, img_w=IMG_W, lan
         C = encoded_img.shape[-1] // (feat_h * feat_w)
         x = layers.Reshape((feat_h, feat_w, C), name="actor_map")(encoded_img)
         img_for_actor = layers.GlobalAveragePooling2D(name="actor_gap")(x)
+    actor_history = history
+    if history_dropout > 0:   # NEW (C1-drop): the actor's copy only
+        actor_history = [HistoryDropout(history_dropout, seed=init_seed + 4000,
+                                        name="actor_history_dropout")(history[0])]
     actor_features = layers.Concatenate()(
         [img_for_actor, state_input, language_input]
-        + anchor + history)   # NEW (Phase 2): + a_n(t-1); NEW (history): + h(t)
+        + anchor + actor_history)   # NEW (Phase 2): + a_n(t-1); NEW (history): + h(t)
     a_x = layers.Dense(256, activation="relu")(actor_features)
     if action_chunk is None:
         action_output = layers.Dense(action_dim, name="action_output")(a_x)

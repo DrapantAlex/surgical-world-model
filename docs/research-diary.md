@@ -2748,3 +2748,97 @@ START/STOP groups (median splits of past and future 16-step motion), C1 vs B1:
 #### Decision
 
 To be made: history dropout on C1 (the pre-registered orange step), C2 on C1 (after the dead-ReLU fix), or seeds 1 and 2 of C1 and B1.
+
+### Phase C1b: does C1's image overlap the history? (2×2 eval test, plan, decided 2026-12-12)
+
+An eval-only test of the C1 reading "the image replaces the history, it adds nothing", before choosing between history dropout and C2. No training. Runs: B1, C1 (image) and K4 (state-only, history only). Best weights, the same 17,692 val pairs.
+
+For each image run, four conditions (`check_image_use.py --zero-history`):
+
+| | real frame | mean train frame |
+|---|---|---|
+| **real history** | (a) baseline | (c) as in C1's results |
+| **history = 0** | (d) new | (e) new |
+
+K4: only (a) and (d). Per condition: the actor loss (option C, per pair), mm and degrees; for (a) and (d) also per START/STOP group.
+
+Two numbers per run:
+- **history penalty** = d/a − 1: what the actor loses without the motion history;
+- **image penalty without history** = e/d − 1, against the image penalty with history, c/a − 1.
+
+| | |
+|---|---|
+| Question | Does C1's image carry motion information that overlaps the history? |
+| Hypothesis | The WM put motion information into the encoder's features, so C1's actor can partly fall back on the image when the history is missing. |
+| Prediction (overlap) | C1's image penalty is clearly larger without history (e/d − 1 > c/a − 1 = +7.3 %), and C1's history penalty is smaller than B1's (by ≥ 1 point). |
+| Surprise | No overlap: C1's image penalty is about the same with or without history, and C1 and B1 lose the same from zeroing it. |
+| Change | None in training: the history input set to 0 at evaluation. |
+
+**Limits, stated in advance:**
+1. History = 0 is an in-distribution input: in these units it means "no motion in the last 4 steps", seen at window starts. The test asks "what if the robot had been still?", so STOP-like predictions get more likely; hence the START/STOP groups.
+2. A negative result is weak: the actor never trained without history, so it may not use the image's motion information even if it is there. A smaller history penalty in C1 is evidence of overlap; an equal one does not prove there is none (only history dropout in training can settle that).
+
+**What follows:** overlap → history dropout on C1 is likely to work, it goes first. No overlap → C2 moves up.
+
+### Results: Phase C1b (2×2 frame × history, eval only)
+
+`check_image_use.py --zero-history` on B1, C1 and K4 (run in parallel on three GPUs) → `outputs/analysis/history_overlap/<run>.json`. Trust: (a) equals each run's saved numbers (C1 loss 0.4158, mm 1.3887); C1's (c) reproduces the saved +7.32 % (the same mean frame); groups 7288 / 1558 / 1558 / 7288 as in `look_phase_a`. [M]
+
+| | B1 (WM off) | C1 (WM on) | K4 (state-only) |
+|---|---|---|---|
+| (a) real frame, real history: loss / mm / deg | 0.4164 / 1.393 / 0.366 | 0.4158 / 1.389 / 0.365 | 0.4164 / 1.405 / 0.367 |
+| (c) mean frame, real history | 0.4272 / 1.424 / 0.372 | 0.4462 / 1.518 / 0.388 | – |
+| (d) real frame, history = 0 | 0.8005 / 2.781 / 0.556 | 0.8033 / 2.784 / 0.558 | 0.8006 / 2.780 / 0.556 |
+| (e) mean frame, history = 0 | 0.8052 / 2.790 / 0.558 | 0.8149 / 2.820 / 0.567 | – |
+| **history penalty** d/a − 1 (loss / mm / deg) | +92.3 / +99.6 / +51.8 % | **+93.2 / +100.5 / +52.8 %** | +92.3 / +97.9 / +51.8 % |
+| **image penalty with history** c/a − 1 | +2.6 / +2.2 / +1.8 % | +7.3 / +9.3 / +6.2 % | – |
+| **image penalty without history** e/d − 1 | +0.6 / +0.3 / +0.5 % | **+1.4 / +1.3 / +1.6 %** | – |
+
+History penalty per group, (a) → (d), mm / deg (the three runs agree within 2 points):
+
+| group | B1 | C1 | K4 |
+|---|---|---|---|
+| still → still | +19.6 / +9.8 % | +20.4 / +10.8 % | +18.7 / +9.1 % |
+| START | +66.4 / +43.9 % | +68.5 / +43.0 % | +66.9 / +44.2 % |
+| STOP | +30.4 / +36.6 % | +30.0 / +39.8 % | +27.4 / +38.1 % |
+| moving → moving | +134.6 / +58.5 % | +135.8 / +59.6 % | +132.5 / +58.4 % |
+
+- **Without history, all three models land at the same point: stand-still.** (d) is 2.78 mm / 0.556° for B1, C1 and K4, and stand-still on these pairs is 2.76 mm / 0.557° (from × stand-still in `look_phase_a`), i.e. ≈ 1.00–1.01 × stand-still. With zero history, the image does not tell any actor that the robot is moving. [M]
+- **The image matters less, not more, once the history is gone:** C1's image penalty drops from +7.3 % to +1.4 % (B1: +2.6 → +0.6 %). The image's effect works *together* with the history (it adjusts the motion the history describes), it does not stand in for it. [M for the numbers; "adjusts" is H]
+- **C1 loses slightly more than B1 from zeroing the history** (+93.2 vs +92.3 %), the opposite of the predicted smaller penalty. [M]
+
+#### In five lines
+
+| | |
+|---|---|
+| Prediction (overlap: image penalty larger without history; C1's history penalty ≥ 1 point smaller than B1's) | **Not supported, reversed:** image penalty +7.3 → +1.4 %; C1's history penalty +0.9 points *larger*. |
+| Surprise | **"No overlap"**, and stronger than pre-registered: the image's contribution depends on the history being there. |
+| Hypothesis (the WM put motion information into the encoder) | Not supported in a form the trained actor can use: without history C1 ≈ B1 ≈ K4 ≈ stand-still. One frame cannot show velocity; what C1's image adds is a correction of the history's motion. [H] |
+| Limit (pre-registered) | The actor never trained without history, so motion information in the features it could learn to use is not ruled out; only training (history dropout) can show it. |
+| What follows (pre-registered) | No overlap → **C2 moves up**. History dropout stays possible, but its premise (a usable motion signal in one frame) is weakened. |
+
+#### Decision
+
+To be made: C2 first (after the dead-ReLU fix), or history dropout first (code built and checked, see "Phase C1-drop").
+
+### Phase C1-drop: history dropout on the actor (plan, code built 2026-12-12; launch on hold)
+
+The orange step of the C1 decision tree. Code: `--history-dropout p` (`train.py`, `run_history_dropout`), the weight-free layer `HistoryDropout` (`swm.py`) on the **actor's copy** of `history_input` only. In training, on a share p of pairs the whole history vector (68 numbers) becomes 0, with no 1/(1−p) rescale, so 0 keeps meaning "no motion" (as in C1b). The WM keeps the real history; a(t−1) is never dropped; evaluation never drops. Own seed (init_seed + 4000). Decisions: actor only, whole vector, p = 0.3, two runs (C1 + drop and the control B1 + drop).
+
+`check_history_dropout.py` on C1 (p = 0.3 vs C1's p = 0), ALL OK [M]:
+- parameter counts identical to C1: 59,268,891 total, all trainable, 0 non-trainable, 28 weight variables. The SeedGenerator's state is not a model weight: not in `model.weights`, not in `best.weights.h5`;
+- initial weights bit-identical to C1 (no initialisation confound, unlike A4 / A5);
+- C1's `best.weights.h5` loads into both models; with `training=False` the outputs are bit-identical (so `--eval-only`, `check_image_use` and `look_phase_a` rebuild such a run as before);
+- `training=True`: each row exactly its input or exactly 0; zeroed share 0.305 (p = 0.3, 3,200 rows); masks differ per batch; two builds with the same seed draw the same masks (each training call takes one draw);
+- WM outputs bit-identical with `training=True`; the actor output differs on 33 % of rows;
+- untrained actor = a_n(t−1) exactly, also with `training=True`.
+
+| | |
+|---|---|
+| Question | If the actor sometimes trains without its motion history, does it use the WM-shaped image and become more accurate? |
+| Hypothesis | C1's image holds motion or phase information the actor ignores while the history is there. |
+| Prediction | C1+drop < C1 and < B1+drop in mm and deg (most at START / STOP). **Interaction** (C1+drop − C1) − (B1+drop − B1) < 0 in mm and in deg: the WM's image helps beyond dropout's regularising effect. In C1b's 2×2, C1+drop's history penalty d/a smaller than B1+drop's. |
+| Surprise | Interaction ≈ 0 (C1+drop ≈ B1+drop: no usable motion information in the image), or both worse than C1 / B1 (dropout only hurts the history path). |
+| Change | `--history-dropout 0.3` (vs C1; control vs B1). |
+
+Confounds: one seed; R0's seed spread (≈ 0.9 % mm, 0.3 % deg) applies to each of the four terms of the interaction, so |interaction| must clearly exceed it. **On hold:** C1b found no overlap (the image's effect depends on the history), which weakens the premise; see the C1b decision.

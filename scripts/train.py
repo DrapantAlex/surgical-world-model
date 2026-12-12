@@ -109,6 +109,10 @@ def parse_args():
                    help="K: the history holds the K most recent one-step changes, lag by lag "
                         "(data.load_split history_steps; state-only A5); needs --history; "
                         "default 1 (as before)")
+    p.add_argument("--history-dropout", type=float, default=0.0,         # NEW (C1-drop)
+                   help="p: in training, the actor's whole history input is set to 0 on a share p "
+                        "of pairs (no rescale; the WM keeps it; evaluation never drops); needs "
+                        "--history; default 0 (as before)")
     p.add_argument("--state-chunk", type=int, default=None,              # NEW (C2)
                    help="k: one future-state head per state group, s(t+1..t+k), R1-C-style "
                         "(zero-initialised change ÷ F_s + s(t)), L1 on the option-C-style "
@@ -171,6 +175,8 @@ def parse_args():
         p.error("--absolute needs --chunk")
     if args.history_steps < 1 or (args.history_steps > 1 and not args.history):   # NEW (B1)
         p.error("--history-steps K needs --history and K >= 1")
+    if not 0.0 <= args.history_dropout < 1.0 or (args.history_dropout > 0 and not args.history):
+        p.error("--history-dropout p needs --history and 0 <= p < 1")   # NEW (C1-drop)
     if args.state_chunk is not None or args.w_state_groups is not None:   # NEW (C2)
         if args.state_chunk is None or args.w_state_groups is None:
             p.error("--state-chunk and --w-state-groups go together")
@@ -445,6 +451,7 @@ def train(args):
                                 "actor_img": args.actor_img,                    # NEW (M2)
                                 "rot6d": args.rot6d,                            # NEW (B1)
                                 "history_steps": args.history_steps,            # NEW (B1)
+                                "history_dropout": args.history_dropout,        # NEW (C1-drop)
                                 "state_chunk": args.state_chunk,                # NEW (C2)
                                 "backbone_lr_ratio": args.backbone_lr_ratio,    # NEW (B3a)
                                 "keep_ranges": Path(args.keep_ranges).name if args.keep_ranges else None,
